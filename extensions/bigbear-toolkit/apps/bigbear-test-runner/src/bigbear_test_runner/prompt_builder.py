@@ -69,7 +69,8 @@ def _render_case(task: plan_loader.Task) -> str:
     lines = []
     if case.get("case_precondition"):
         lines.append(f"前置条件: {case['case_precondition']}")
-    if task.type == plan_loader.CaseType.WEB:
+    if task.type in (plan_loader.CaseType.WEB, plan_loader.CaseType.APP):
+        # app 用例与 web 同构(uitest):steps 列表 + expected 列表。
         lines.append("执行步骤:")
         for index, step in enumerate(content.get("steps") or [], 1):
             lines.append(f"{index}. {step}")
@@ -170,6 +171,26 @@ def build_task_message(
         ],
     )
 
+    # 每种类型的固定执行方式:写进 Task 消息,agent 不必从 system_prompt 猜。
+    execution_hints = {
+        plan_loader.CaseType.WEB: (
+            f"所有 playwright-cli 命令必须带 `-s={browser_session}` 并加 `--headed`;"
+            "执行方式见 playwright-cli 技能的 SKILL.md。"
+        ),
+        plan_loader.CaseType.API: (
+            "一律调用 bigbear_api_cli.py execute(--project <项目根> --case-id <用例id> "
+            "--ctx-file <UTF-8 JSON 文件>),禁止用 curl/requests 手拼请求替代 api-cli。"
+        ),
+        plan_loader.CaseType.APP: (
+            "先 `adb devices -l` 确认设备在线;用 bigbear-android-cli 按用例步骤逐条驱动"
+            "(launch/click/input/swipe/keyevent/dump-ui);中文输入走剪贴板粘贴方案,"
+            "失败立即停止并如实上报,不做兜底重试。"
+        ),
+    }
+    hint = execution_hints.get(task.type)
+    if hint is not None:
+        sections.extend(["", "## 执行方式", hint])
+
     if task.type in (plan_loader.CaseType.WEB, plan_loader.CaseType.API):
         sections.extend(
             [
@@ -177,11 +198,11 @@ def build_task_message(
                 "## Browser Session",
                 f"每条 playwright-cli 命令必须带 `-s={browser_session}`。",
                 "当前 Task 完成后不要关闭浏览器,后续 Task 会继续使用该会话。",
-                "",
-                "## 测试设备",
-                _render_devices(project.devices),
             ],
         )
+
+    if task.type != plan_loader.CaseType.DYNAMIC_FUNCTION:
+        sections.extend(["", "## 测试设备", _render_devices(project.devices)])
 
     return "\n".join(sections)
 

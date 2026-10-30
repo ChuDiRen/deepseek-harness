@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from typing import Any
 
 from bigbear_test_runner.plan_loader import ExecStrategy, Plan, ProjectBundle
 
@@ -53,6 +54,62 @@ def _make_empty_pytest_config() -> Path:
     return Path(name)
 
 
+def _write_batch_result(report_dir: Path, plan: Plan, run_id: str, exit_code: int) -> Path | None:
+    """把 task-results/*.json 聚合为 report_dir/batch_result.json。
+
+    pytest_flow_case 每 task 落一个独立 JSON 文件(跨 xdist worker 安全),
+    这里只做聚合与排序;拿不到记录的 task 如实缺席,不伪造状态。
+    返回写入路径;没有任何记录时返回 None(报告链据此如实降级)。
+    """
+    results_dir = report_dir / "task-results"
+    records: list[dict[str, Any]] = []
+    for file in sorted(results_dir.glob("*.json")):
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            print(f"[batch] 跳过损坏的 task 记录 {file.name}: {e}", file=sys.stderr)
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    if not records:
+        return None
+    records.sort(key=lambda r: (int(r.get("flow_index", 0)), int(r.get("task_index", 0))))
+    flows: list[dict[str, Any]] = []
+    for flow_index, flow in enumerate(plan.flows):
+        tasks = [r for r in records if int(r.get("flow_index", -1)) == flow_index]
+        if not tasks:
+            continue
+        flows.append(
+            {
+                "flow_id": flow.id,
+                "flow_index": flow_index,
+                "title": flow.title,
+                "tasks": [
+                    {
+                        "task_index": r.get("task_index"),
+                        "title": r.get("title", ""),
+                        "type": r.get("type", ""),
+                        "status": r.get("status", "FAIL"),
+                        "reason": r.get("reason", ""),
+                    }
+                    for r in tasks
+                ],
+            }
+        )
+    batch = {
+        "plan_id": plan.id,
+        "plan_name": plan.name,
+        "run_id": run_id,
+        "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pytest_exit_code": exit_code,
+        "flows": flows,
+    }
+    batch_path = report_dir / "batch_result.json"
+    batch_path.write_text(json.dumps(batch, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"[batch] batch_result.json 已写出: {batch_path}", file=sys.stderr, flush=True)
+    return batch_path
+
+
 async def execute_plan(
     plan: Plan,
     project: ProjectBundle,
@@ -63,8 +120,14 @@ async def execute_plan(
     report_dir: Path | None = None,
 ) -> int:
     """启动 pytest;serial 单进程执行,parallel 按 Flow 数量启用 xdist。"""
-    if not os.environ.get("AGENT_AI_API_KEY"):
-        raise ExecutionError("缺少环境变量 AGENT_AI_API_KEY,请在 .env 中配置后重试。")
+    # agent.py 有别名回退,这里同样认部署注入的 DSH_BIGBEAR_AGENT_AI_API_KEY,
+    # 避免两处键名约定不一致导致"agent 能起、executor 先炸"。
+    api_key = os.environ.get("AGENT_AI_API_KEY") or os.environ.get("DSH_BIGBEAR_AGENT_AI_API_KEY")
+    if not api_key:
+        raise ExecutionError(
+            "缺少环境变量 AGENT_AI_API_KEY(或别名 DSH_BIGBEAR_AGENT_AI_API_KEY),"
+            "请在 .env 中配置后重试。"
+        )
 
     if not plan.flows:
         print(f"[plan] {plan.id} → COMPLETED (flows=0)", flush=True)
@@ -84,6 +147,7 @@ async def execute_plan(
     html_dir = report_dir / "allure-report"
 
     env = os.environ.copy()
+    task_results_dir = report_dir / "task-results"
     env.update(
         {
             "AIQE_PROJECT_DIR": str(project.project_dir),
@@ -92,6 +156,8 @@ async def execute_plan(
             "AIQE_SKILLS_DIRS": json.dumps(skills_dirs or [], ensure_ascii=False),
             "AIQE_DEBUG": "1" if debug else "0",
             "AIQE_RUN_ID": run_id,
+            # pytest_flow_case 每 task 落一个 JSON,executor 运行后聚合为 batch_result.json
+            "AIQE_TASK_RESULTS_DIR": str(task_results_dir),
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         },
     )
@@ -236,6 +302,14 @@ async def execute_plan(
         f"execution.strategy={plan.strategy.value}\n",
         encoding="utf-8",
     )
+
+    # 聚合逐 task 记录为 batch_result.json;没有记录(全部 task 未落盘)时如实缺席。
+    if _write_batch_result(report_dir, plan, run_id, exit_code) is None:
+        print(
+            "[batch] 未收集到任何 task 记录,batch_result.json 未生成",
+            file=sys.stderr,
+            flush=True,
+        )
 
     allure_command = shutil.which("allure")
     if allure_command:

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import traceback
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import allure
@@ -118,6 +119,37 @@ def _close_browser(browser_session: str) -> None:
         )
 
 
+def _record_task(
+    flow_index: int,
+    flow: plan_loader.Flow,
+    task_index: int,
+    task: plan_loader.Task,
+    status: str,
+    reason: str,
+) -> None:
+    """把单 task 结果落成独立 JSON 文件,供 executor 聚合为 batch_result.json。
+
+    一 task 一文件:xdist 多 worker 并发执行时互不覆写。未配置
+    AIQE_TASK_RESULTS_DIR(旧调用方)时静默跳过,不影响执行。
+    """
+    results_dir = os.environ.get("AIQE_TASK_RESULTS_DIR")
+    if not results_dir:
+        return
+    run_id = os.environ.get("AIQE_RUN_ID", "run")
+    record = {
+        "flow_index": flow_index,
+        "flow_id": flow.id,
+        "task_index": task_index,
+        "title": task.title,
+        "type": task.type.value,
+        "status": status,
+        "reason": reason,
+    }
+    target = Path(results_dir) / f"{run_id}-{flow_index:03d}-{task_index:03d}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def test_flow(flow_index: int) -> None:
     plan, project = _load_context()
     flow = plan.flows[flow_index]
@@ -178,6 +210,10 @@ def test_flow(flow_index: int) -> None:
                         "Output",
                         allure.attachment_type.JSON,
                     )
+                    _record_task(
+                        flow_index, flow, task_index, task,
+                        result["status"], str(result.get("reason") or ""),
+                    )
 
                     if result["status"] == "FAIL":
                         pytest.fail(str(result.get("reason") or "Agent 执行失败"))
@@ -195,6 +231,7 @@ def test_flow(flow_index: int) -> None:
                         "Output",
                         allure.attachment_type.TEXT,
                     )
+                    _record_task(flow_index, flow, task_index, task, "FAIL", str(e))
                     pytest.fail(f"Task {task_index} 执行失败: {e}")
     finally:
         allure.attach(

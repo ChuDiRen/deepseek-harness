@@ -25,6 +25,7 @@ class PlanLoadError(Exception):
 class CaseType(Enum):
     WEB = "web"
     API = "api"
+    APP = "app"
     DYNAMIC_FUNCTION = "dynamic-function"
 
 
@@ -284,7 +285,9 @@ def _parse_task(project_dir: Path, raw: dict[str, Any]) -> Task:
     ]
     case: dict[str, Any] | None = None
     abs_path: Path | None = None
-    if case_type in (CaseType.WEB, CaseType.API):
+    # app 用例与 web 同构(uitest:steps/expected),一样走 _index.yaml 索引解析,
+    # 索引目录为 AI-自动化测试用例/app/。
+    if case_type in (CaseType.WEB, CaseType.API, CaseType.APP):
         case, abs_path = _resolve_case(project_dir, case_type.value, source_id)
     elif case_type == CaseType.DYNAMIC_FUNCTION:
         func = _find_dynamic_function(project_dir, source_id)
