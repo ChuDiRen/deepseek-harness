@@ -17,7 +17,9 @@ bigbear-agents/
 ├── src/                # 源码：宿主插件（index/config）+ 浏览器设置页（client/）
 ├── tsdown.config.ts    # 双面构建：node ESM lib/index.js + client CJS lib/client.js（闭包工厂）
 ├── lib/                # 构建产物，入库——部署机不做本地构建
-└── personas/*.md       # 每链一份人格文本（独立 diff，改这里即改智能体）
+├── personas/*.md       # 每链一份人格文本（独立 diff，改这里即改智能体）
+└── personas/_shared/iron-laws.md
+                        # 共享铁律段：persona 末行以 {{BIGBEAR_IRON_LAWS}} 标记，src 注册期拼接，激活期 guard 校验残留
 ```
 
 ## 部署配置入口（前端设置页）
@@ -56,8 +58,13 @@ bigbear-agents/
 - **toolkit 相对定位**：技能目录按「设置页 `toolkitDir` → `BIGBEAR_TOOLKIT_DIR`
   环境变量 → 本包的 `../../bigbear-toolkit/.claude/skills` → 历史独立路径」解析，
   全不存在时激活报错并列出尝试过的路径。persona 里的运行时路径用
-  `{{BIGBEAR_SKILL_DIR}}` 占位符，注册时由插件替换（该占位符刻意避开 prompt
-  模板的 `{{…}}` 语法）。
+  `{{BIGBEAR_SKILL_DIR}}` 占位符，注册时由插件替换（花括号形但大写命名，不满足
+  prompt 模板变量名规则 `/^[a-z][a-z0-9_]*$/`，未替换会在注册期校验与激活期
+  guard 处 fail loud）。
+- **共享铁律段**：`personas/_shared/iron-laws.md` 在注册期拼接进每个 persona 的
+  `{{BIGBEAR_IRON_LAWS}}` 标记处——与 `{{BIGBEAR_SKILL_DIR}}` 同性质：注册前替换，
+  persona 缺标记激活即抛错。该共享文件禁止出现任何 `{{` 字面量（guard 只放行
+  `{{model}}`/`{{provider}}`）。
 - **密钥不入库**：toolkit 只带脱敏 `.env.example`；key 走设置页或部署机本地
   `.env`，仓库零密钥。
 - **profile 挂接**：不写 `$DSH_HOME/.agent-presets/` 副本（那会产生遮蔽副本、
@@ -65,16 +72,27 @@ bigbear-agents/
 
 ## 修改与验证
 
-- 加链：`personas/` 加一个 md（必须含 `{{BIGBEAR_SKILL_DIR}}` 占位符）+ `PRESETS`
-  加一项；改公共能力行只动 `commonPlugins()`。
+- 加链：`personas/` 加一个 md（必须含 `{{BIGBEAR_SKILL_DIR}}` 占位符与
+  `{{BIGBEAR_IRON_LAWS}}` 标记，铁律段由共享文件自动拼接）+ `PRESETS` 加一项；
+  改公共能力行只动 `commonPlugins()`。
 - persona 前缀的模板插值严格：只允许 `{{model}}`/`{{provider}}` 与
-  `{{BIGBEAR_SKILL_DIR}}`（注册前已被替换），其余 `{{...}}` 字面量会在会话轮报
-  unknown prompt variable。
+  `{{BIGBEAR_SKILL_DIR}}`/`{{BIGBEAR_IRON_LAWS}}`（后两者注册前已被替换），
+  其余 `{{...}}` 字面量会在激活期被 guard 拦下（注册即抛错）；漏替换的模板
+  变量名才会拖到会话轮报 unknown prompt variable。
 - 改完必须重新构建 **并刷新 profile 副本**（pnpm 对 `file:` 依赖做真实目录拷贝）：
 
 ```bash
-cd extensions/bigbear-agents && E:.../node_modules/.bin/tsdown   # 双面构建
+pnpm -C extensions/bigbear-agents run bundle                      # 双面构建（脚本体 node ../../node_modules/tsdown/dist/run.mjs，依赖仓库根 node_modules）
+node extensions/bigbear-agents/scripts/verify-registration.mjs    # 注册门禁：3 预设注册、占位符替换、skill 目录
+cd extensions/bigbear-agents && node ../../node_modules/typescript/bin/tsc -p tsconfig.typecheck.json  # 类型检查（前置：仓库 pnpm run build:artifacts）
 cd ~/.dsh/profiles/web && pnpm install                            # 刷新拷贝
 pnpm dsh --profile web --dump-config | grep bigbear-agents        # 组合门
 node --import tsx/esm apps/cli/src/bin.ts web --no-open           # 启动门 + UI 验收
 ```
+
+- **接线**（写 `~/.dsh`，不动仓库）：先确保 web profile 存在（`pnpm dsh
+  --profile web --no-open` 首启创建，或手工放一个含 `package.json` 与
+  `dsh.profile.bundles` 的骨架——`install-to-profile.mjs` 对缺 package.json 的
+  profile 直接抛错），再跑 `node extensions/install-to-profile.mjs web`（建
+  vendor junction + `file:` 依赖 + bundles 追加 + `pnpm install`），重启 dsh，
+  用上面的 dump-config 组合门确认加载。

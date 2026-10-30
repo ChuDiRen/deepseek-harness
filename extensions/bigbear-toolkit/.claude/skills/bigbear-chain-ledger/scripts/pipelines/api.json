@@ -1,0 +1,49 @@
+{
+  "chain": "api",
+  "title": "接口自动化链路（mitmproxy 录制 → 文档 → 用例 → 编排 → 计划 → 执行 → 报告）",
+  "steps": [
+    {
+      "id": "record",
+      "name": "流量录制",
+      "gates": [{ "type": "artifact", "pattern": "AI-信息采集/*/raw*.json" }]
+    },
+    {
+      "id": "doc",
+      "name": "接口文档",
+      "gates": [{ "type": "artifact", "pattern": "AI-接口管理/**/*.md" }]
+    },
+    {
+      "id": "case",
+      "name": "接口用例",
+      "gates": [{ "type": "artifact", "pattern": "AI-测试用例/**/*.md" }]
+    },
+    {
+      "id": "orchestrate",
+      "name": "自动化编排",
+      "gates": [{ "type": "yaml", "pattern": "AI-自动化测试用例/api/**/*.yaml" }]
+    },
+    {
+      "id": "plan",
+      "name": "测试计划",
+      "gates": [{ "type": "yaml", "pattern": "AI-自动化测试计划/*/meta.yaml" }]
+    },
+    {
+      "id": "execute",
+      "name": "计划执行",
+      "gates": [
+        {
+          "type": "any",
+          "patterns": [
+            "AI-自动化测试报告/*/*/batch_result.json",
+            "AI-自动化测试报告/*/*/environment.properties"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "report",
+      "name": "HTML 报告",
+      "gates": [{ "type": "any", "patterns": ["AI-自动化测试报告/**/report.html"] }]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 import { access, constants, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-//#region ../../vendor/cosmokit/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+cosmokit@1.8.6/node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -255,7 +255,7 @@ var Time;
 	Time.template = template;
 })(Time || (Time = {}));
 //#endregion
-//#region ../../vendor/schemastery/lib/index.mjs
+//#region node_modules/.pnpm/@deepseek-ai+schemastery@3.18.5/node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
@@ -912,7 +912,8 @@ const Config = Schema.object({
 	runnerModel: Schema.string().volatile(),
 	webModel: Schema.string().volatile(),
 	androidModel: Schema.string().volatile(),
-	visionModel: Schema.string().volatile()
+	visionModel: Schema.string().volatile(),
+	enableMcp: Schema.boolean().volatile()
 });
 /** Unwrap one field's live reference into its current trimmed value. */
 function text(value) {
@@ -920,6 +921,10 @@ function text(value) {
 	if (typeof raw !== "string") return void 0;
 	const trimmed = raw.trim();
 	return trimmed === "" ? void 0 : trimmed;
+}
+/** Read one volatile boolean; only an explicit `true` counts. */
+function flag(value) {
+	return (isVolatile(value) ? value.get() : value) === true;
 }
 /** Read the row config into plain trimmed values for one apply generation. */
 function plainConfig(config) {
@@ -930,7 +935,8 @@ function plainConfig(config) {
 		runnerModel: text(config.runnerModel),
 		webModel: text(config.webModel),
 		androidModel: text(config.androidModel),
-		visionModel: text(config.visionModel)
+		visionModel: text(config.visionModel),
+		enableMcp: flag(config.enableMcp)
 	};
 }
 /**
@@ -992,13 +998,36 @@ const inject = ["agentPresets", "shellEnv"];
 const PERSONAS_DIR = fileURLToPath(new URL("../personas/", import.meta.url));
 /**
 * Persona placeholder replaced with the resolved skill directory at
-* registration time. Deliberately not `{{…}}`-shaped: the persona prefix is
-* itself a strict prompt template, and only registered variables may keep
-* that syntax.
+* registration time. The placeholder is `{{…}}`-shaped but uppercase, so it
+* does not satisfy the strict template's variable-name rule
+* (`/^[a-z][a-z0-9_]*$/`); left unreplaced it throws as a malformed prompt
+* variable when a prompt builds. Registration guarantees replacement: the
+* per-persona validation in {@link apply} plus its `replaceAll` chain, with
+* {@link assertNoUnresolvedPlaceholders} as the activation-time backstop.
 */
 const SKILL_DIR_PLACEHOLDER = "{{BIGBEAR_SKILL_DIR}}";
+/**
+* Persona marker spliced with the shared iron-law paragraph from
+* {@link IRON_LAWS_PATH} at registration time; same uppercase `{{…}}`-shaped
+* contract as {@link SKILL_DIR_PLACEHOLDER}.
+*/
+const IRON_LAWS_MARKER = "{{BIGBEAR_IRON_LAWS}}";
+/** Shared iron-law paragraph spliced into every persona at {@link IRON_LAWS_MARKER}. */
+const IRON_LAWS_PATH = join(PERSONAS_DIR, "_shared", "iron-laws.md");
+/**
+* Prompt variables the agent loop registers (`packages/core/agent-loop`):
+* the only `{{…}}` syntax allowed to survive the persona splice into the
+* strict prompt template.
+*/
+const PROMPT_VARIABLES = ["model", "provider"];
 /** Historical toolkit location used before the toolkit moved into this repository. */
 const LEGACY_TOOLKIT_DIR = "E:/Full-link-load-testing/bigbear-toolkit";
+/**
+* The bigbear MCP server (ledger / validate_yaml / render_report tools) shipped
+* beside the toolkit; {@link Config.enableMcp} gates whether the presets mount
+* it through `@deepseek-ai/dsh-mcp-client`.
+*/
+const MCP_SERVER_PATH = fileURLToPath(new URL("../../bigbear-toolkit/apps/bigbear-mcp-server/server.mjs", import.meta.url));
 /**
 * Locate the bigbear toolkit's SKILL.md library. Resolution order: the row
 * config's `toolkitDir`, then the `BIGBEAR_TOOLKIT_DIR` environment variable,
@@ -1176,6 +1205,36 @@ function applyEnv(ctx, config) {
 	});
 }
 /**
+* Read the shared iron-law paragraph spliced into every persona. A missing or
+* empty file fails loud here instead of leaving every persona's closing
+* iron-law line silently empty.
+* @returns the trimmed iron-law text.
+*/
+async function readIronLaws() {
+	let text;
+	try {
+		text = await readFile(IRON_LAWS_PATH, "utf8");
+	} catch (error) {
+		throw new Error(`bigbear-agents: shared iron-law file unreadable at ${IRON_LAWS_PATH}: ${String(error)}`);
+	}
+	if (text.trim() === "") throw new Error(`bigbear-agents: shared iron-law file is empty: ${IRON_LAWS_PATH}`);
+	return text.trim();
+}
+/**
+* Reject a spliced persona prefix that still carries an unresolved `{{…}}`
+* placeholder. Registered prompt variables are the only brace syntax allowed
+* to reach the strict prompt template; anything else — a splice marker that
+* missed its replacement, or `{{…}}` smuggled into the shared iron-law text —
+* would otherwise surface as an unknown prompt variable at the first session
+* turn, so it fails here at activation.
+* @param prefix - spliced persona prefix.
+* @param persona - persona file name for the diagnostic.
+*/
+function assertNoUnresolvedPlaceholders(prefix, persona) {
+	const unresolved = [...prefix.matchAll(/\{\{([^{}]*)\}\}/g)].map((match) => match[1] ?? "").filter((name) => !PROMPT_VARIABLES.includes(name));
+	if (unresolved.length > 0) throw new Error(`bigbear-agents: persona "${persona}" prefix carries unresolved placeholder(s) ${unresolved.map((name) => `{{${name}}}`).join(", ")}; only ${PROMPT_VARIABLES.map((name) => `{{${name}}}`).join(" and ")} may reach the prompt template`);
+}
+/**
 * Install the environment injection and register every bigbear preset. A
 * broken persona or row fails the plugin row's activation loudly; saving new
 * settings reloads this row, which restores the previous environment first.
@@ -1186,18 +1245,32 @@ async function apply(ctx, config = {}) {
 	const values = plainConfig(config);
 	applyEnv(ctx, values);
 	const skillDir = await resolveSkillDir(values.toolkitDir);
+	const ironLaws = await readIronLaws();
 	for (const preset of PRESETS) {
 		const personaTemplate = await readFile(join(PERSONAS_DIR, preset.persona), "utf8");
 		if (!personaTemplate.includes(SKILL_DIR_PLACEHOLDER)) throw new Error(`bigbear-agents: persona "${preset.persona}" lost its ${SKILL_DIR_PLACEHOLDER} placeholder; the runner needs the concrete skill directory at runtime`);
-		const prefix = personaTemplate.replaceAll(SKILL_DIR_PLACEHOLDER, skillDir);
-		const plugins = [{
-			id: "persona",
-			name: "@deepseek-ai/dsh-persona",
-			config: {
-				prefix,
-				text: prefix
-			}
-		}, ...commonPlugins(skillDir)];
+		if (!personaTemplate.includes(IRON_LAWS_MARKER)) throw new Error(`bigbear-agents: persona "${preset.persona}" lost its ${IRON_LAWS_MARKER} marker; the shared iron-law paragraph would not splice in`);
+		const prefix = personaTemplate.replaceAll(SKILL_DIR_PLACEHOLDER, skillDir).replaceAll(IRON_LAWS_MARKER, ironLaws);
+		assertNoUnresolvedPlaceholders(prefix, preset.persona);
+		const plugins = [
+			{
+				id: "persona",
+				name: "@deepseek-ai/dsh-persona",
+				config: { prefix }
+			},
+			...values.enableMcp ? [{
+				id: "mcp-bigbear",
+				name: "@deepseek-ai/dsh-mcp-client",
+				config: {
+					serverName: "bigbear",
+					transport: "stdio",
+					command: process.execPath,
+					args: [MCP_SERVER_PATH],
+					failOnStartupError: false
+				}
+			}] : [],
+			...commonPlugins(skillDir)
+		];
 		const rowProblem = entryListProblem(plugins, `bigbear preset ${preset.id}`);
 		if (rowProblem !== void 0) throw new Error(rowProblem);
 		const dispose = await ctx.agentPresets.register({

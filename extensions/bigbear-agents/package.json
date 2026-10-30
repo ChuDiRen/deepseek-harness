@@ -41,6 +41,6 @@
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "scripts": {
-    "bundle": "tsdown"
+    "bundle": "node ../../node_modules/tsdown/dist/run.mjs"
   }
 }

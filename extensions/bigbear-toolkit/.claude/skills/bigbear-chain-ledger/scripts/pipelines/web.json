@@ -1,0 +1,62 @@
+{
+  "chain": "web",
+  "title": "Web UI 自动化链路（页面采集 → 测试点 → 用例 → 编排 → 计划 → 执行 → 报告）",
+  "steps": [
+    {
+      "id": "record",
+      "name": "页面采集",
+      "gates": [
+        {
+          "type": "any",
+          "patterns": ["AI-信息采集/*/json/*.json", "AI-信息采集/*/img/*.png"]
+        }
+      ]
+    },
+    {
+      "id": "testpoint",
+      "name": "测试点分析",
+      "gates": [{ "type": "artifact", "pattern": "AI-测试点分析/**/*.md" }]
+    },
+    {
+      "id": "case",
+      "name": "测试用例",
+      "gates": [{ "type": "artifact", "pattern": "AI-测试用例/**/*.md" }]
+    },
+    {
+      "id": "orchestrate",
+      "name": "自动化编排",
+      "gates": [
+        {
+          "type": "any",
+          "patterns": [
+            "AI-自动化测试用例/web/**/*.yaml",
+            "AI-自动化测试编排/*.yaml"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plan",
+      "name": "测试计划",
+      "gates": [{ "type": "yaml", "pattern": "AI-自动化测试计划/*/meta.yaml" }]
+    },
+    {
+      "id": "execute",
+      "name": "计划执行",
+      "gates": [
+        {
+          "type": "any",
+          "patterns": [
+            "AI-自动化测试报告/*/*/batch_result.json",
+            "AI-自动化测试报告/*/*/environment.properties"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "report",
+      "name": "HTML 报告",
+      "gates": [{ "type": "any", "patterns": ["AI-自动化测试报告/**/report.html"] }]
+    }
+  ]
+}

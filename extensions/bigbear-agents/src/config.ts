@@ -32,8 +32,14 @@ export interface BigbearConfig {
   readonly webModel?: string | undefined
   /** `ANDROID_AI_MODEL` for bigbear-android-cli. */
   readonly androidModel?: string | undefined
-  /** `VISION_MODEL` for the record CLIs' vision analysis. */
+  /** `WEB_VISION_*`/`DEVICE_VISION_*` model for the record CLIs' vision analysis (never a bare `VISION_*`). */
   readonly visionModel?: string | undefined
+  /**
+   * Mount the bigbear MCP server (`@deepseek-ai/dsh-mcp-client` row) for the
+   * ledger/validate/report tools. Default off: the client package must resolve
+   * in the deployment; a bundled runtime without it must keep this off.
+   */
+  readonly enableMcp?: boolean | undefined
 }
 
 /** Row config as the loader passes it: every volatile field is a live reference. */
@@ -45,6 +51,7 @@ export interface RawBigbearConfig {
   readonly webModel?: Volatile<string | undefined> | undefined
   readonly androidModel?: Volatile<string | undefined> | undefined
   readonly visionModel?: Volatile<string | undefined> | undefined
+  readonly enableMcp?: Volatile<boolean | undefined> | undefined
 }
 
 /** Runtime config schema served to the config editor and the settings page. */
@@ -59,6 +66,7 @@ export const Config = z.object({
   webModel: z.string().volatile(),
   androidModel: z.string().volatile(),
   visionModel: z.string().volatile(),
+  enableMcp: z.boolean().volatile(),
 })
 
 /** Unwrap one field's live reference into its current trimmed value. */
@@ -67,6 +75,12 @@ function text(value: Volatile<string | undefined> | string | undefined): string 
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   return trimmed === '' ? undefined : trimmed
+}
+
+/** Read one volatile boolean; only an explicit `true` counts. */
+function flag(value: Volatile<boolean | undefined> | boolean | undefined): boolean {
+  const raw = isVolatile(value) ? value.get() : value
+  return raw === true
 }
 
 /** Read the row config into plain trimmed values for one apply generation. */
@@ -79,6 +93,7 @@ export function plainConfig(config: RawBigbearConfig): BigbearConfig {
     webModel: text(config.webModel),
     androidModel: text(config.androidModel),
     visionModel: text(config.visionModel),
+    enableMcp: flag(config.enableMcp),
   }
 }
 
