@@ -92,6 +92,8 @@ for (const dir of siblingDataDirs()) {
   })())
   const existing = lstatSync(link, { throwIfNoEntry: false })
   if (existing !== undefined) continue
+  // A freshly initialized profile has no node_modules yet; junction targets need the parent to exist.
+  mkdirSync(dirname(link), { recursive: true })
   symlinkSync(resolve(dir), link, 'junction')
   console.log(`junction ${link} -> ${resolve(dir)}`)
 }
