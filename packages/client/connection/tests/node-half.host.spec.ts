@@ -580,7 +580,7 @@ describe('connection node half', () => {
     await fiber.await()
     const connection = ctx.get('connection') as HostConnectionHandle
     expect(() => connection.rpc.handle('/rpc', async () => ({ ok: true, value: null })))
-      .toThrow(/webServer service is not active/)
+      .toThrow('RPC channels require a WebServer')
     await fiber.dispose()
   })
 
