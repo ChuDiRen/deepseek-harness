@@ -118,8 +118,13 @@ async def execute_plan(
     debug: bool = False,
     skills_dirs: list[str] | None = None,
     report_dir: Path | None = None,
+    workers: int | None = None,
 ) -> int:
-    """启动 pytest;serial 单进程执行,parallel 按 Flow 数量启用 xdist。"""
+    """启动 pytest;serial 单进程执行,parallel 按 Flow 数量启用 xdist。
+
+    ``workers`` 显式覆盖:serial 计划也能强制 Flow 级并行(负向用例已在
+    flow 内按依赖排序,flow 之间无共享状态,web 各 flow 独立浏览器会话)。
+    """
     # agent.py 有别名回退,这里同样认部署注入的 DSH_BIGBEAR_AGENT_AI_API_KEY,
     # 避免两处键名约定不一致导致"agent 能起、executor 先炸"。
     api_key = os.environ.get("AGENT_AI_API_KEY") or os.environ.get("DSH_BIGBEAR_AGENT_AI_API_KEY")
@@ -185,7 +190,10 @@ async def execute_plan(
         str(results_dir),
         "--clean-alluredir",
     ]
-    if plan.strategy == ExecStrategy.PARALLEL:
+    if workers is not None and workers > 0:
+        # 显式 --workers 优先于计划策略:serial 计划可强制并行。
+        command.extend(["-p", "xdist.plugin", "-n", str(min(workers, len(plan.flows) or 1))])
+    elif plan.strategy == ExecStrategy.PARALLEL:
         command.extend(["-p", "xdist.plugin", "-n", str(len(plan.flows))])
 
     cwd = Path.cwd()

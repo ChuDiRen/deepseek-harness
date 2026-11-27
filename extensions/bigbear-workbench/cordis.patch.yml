@@ -1,0 +1,5 @@
+# The dsh-bigbear-workbench bundle patch: one host row that registers the
+# loopback RPC surface; the web client publishes through dsh.client above.
+- insert:
+    - id: bigbear-workbench
+      name: dsh-bigbear-workbench

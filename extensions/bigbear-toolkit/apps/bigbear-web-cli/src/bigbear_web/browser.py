@@ -2,10 +2,13 @@
 """Browser connection management via Playwright CDP"""
 import io
 import base64
+import json
+import os
 import subprocess
-import platform
+import tempfile
 import time
 import sys
+from pathlib import Path
 from typing import Optional
 
 import requests
@@ -16,6 +19,42 @@ from playwright.sync_api import sync_playwright, Browser, Page
 # 配置日志级别，默认只输出 WARNING 及以上
 logger.remove()
 logger.add(sys.stderr, level="WARNING", format="{time:HH:mm:ss} | {level} | {message}", colorize=False)
+
+
+def resolve_browser_executable() -> tuple[Optional[str], str]:
+    """按确定性顺序解析浏览器可执行文件，返回 (路径, 来源说明)。
+
+    旧实现裸名启动 chrome.exe，依赖 PATH 里恰好有 Chrome——没有 Chrome 的
+    机器上 Web 链执行层整体瘫痪（实测教训）。解析顺序：
+    ① 环境变量 BIGBEAR_BROWSER_EXECUTABLE（部署显式指定）
+    ② 工作区环境清单 .venv-bigbear/.bigbear-provisioned.json 的 env.chromium
+       （bigbear-env-bootstrap 写入的确定性路径）
+    ③ 本机 Edge/Chrome 常见安装路径
+    ④ 都没有则返回 None，由调用方报可行动错误。
+    """
+    env_exe = os.environ.get("BIGBEAR_BROWSER_EXECUTABLE", "").strip()
+    if env_exe and Path(env_exe).exists():
+        return env_exe, "环境变量 BIGBEAR_BROWSER_EXECUTABLE"
+    manifest = Path.cwd() / ".venv-bigbear" / ".bigbear-provisioned.json"
+    if manifest.exists():
+        try:
+            exe = (json.loads(manifest.read_text(encoding="utf-8")).get("env") or {}).get("chromium", "")
+            if exe and Path(exe).exists():
+                return exe, "工作区环境清单 .bigbear-provisioned.json"
+        except (OSError, ValueError):
+            pass
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    candidates = [
+        program_files_x86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        program_files / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        program_files / "Google" / "Chrome" / "Application" / "chrome.exe",
+        program_files_x86 / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand), f"本机浏览器安装路径（{cand.parent.parent.parent.name}）"
+    return None, "未找到浏览器（设 BIGBEAR_BROWSER_EXECUTABLE 或先跑 bigbear-env-bootstrap --playwright）"
 
 
 class PlaywrightBrowser:
@@ -110,36 +149,20 @@ class PlaywrightBrowser:
             return False
 
     def _check_and_relaunch_if_needed(self, port: int = 9222) -> Page:
-        """检查浏览器设置，如有需要则重启"""
+        """连接浏览器，进程不在则启动。
+
+        DPI 缩放非 100% 时只警告不重启：--force-device-scale-factor=1 已在
+        启动参数里，远程页面 evaluate 到的 devicePixelRatio 反映系统缩放，
+        重启改变不了它（本机 125% 缩放曾致重启循环并炸掉连接状态）。
+        """
         try:
-            page = self._connect_sync()
-        except Exception as e:
+            return self._connect_sync()
+        except Exception:
             logger.info("未检测到运行中的浏览器，正在启动新浏览器...")
             self._launch_and_disconnect(port=port, user_data_dir=self._user_data_dir)
             page = self.page
-            if not self.verify_browser_scale():
-                logger.warning("检测到浏览器DPI设置不符合要求，尝试重启...")
-                self._close_sync()
-                time.sleep(1)
-                self._launch_and_disconnect(port=port, user_data_dir=self._user_data_dir)
-                page = self.page
-                if self.verify_browser_scale():
-                    logger.info("浏览器已重启，DPI设置正确")
-                else:
-                    logger.error("重启后仍无法确认DPI设置正确，请手动关闭不符合要求的Chrome后重试")
+            self.verify_browser_scale()  # 警告性检测，不触发重启
             return page
-
-        if not self.verify_browser_scale():
-            logger.warning("检测到浏览器DPI设置不符合要求，尝试重启...")
-            self._close_sync()
-            time.sleep(1)
-            self._launch_and_disconnect(port=port, user_data_dir=self._user_data_dir)
-            page = self.page
-            if self.verify_browser_scale():
-                logger.info("浏览器已重启，DPI设置正确")
-            else:
-                logger.error("重启后仍无法确认DPI设置正确，请手动关闭不符合要求的Chrome后重试")
-        return page
 
     def get_dpr(self) -> float:
         """获取当前浏览器的 devicePixelRatio"""
@@ -165,13 +188,9 @@ class PlaywrightBrowser:
 
     def _launch_and_disconnect(self, port: int = 9222, user_data_dir: str = None):
         """Launch browser using subprocess, then connect via CDP"""
-        chrome_paths = {
-            "Windows": "chrome.exe",
-            "Darwin": "Google Chrome",
-            "Linux": "google-chrome"
-        }
-
-        chrome = chrome_paths.get(platform.system(), "google-chrome")
+        chrome, source = resolve_browser_executable()
+        if not chrome:
+            raise RuntimeError(f"浏览器启动失败：{source}；可设 BIGBEAR_BROWSER_EXECUTABLE 后重试")
 
         cmd = [
             chrome,
@@ -187,10 +206,37 @@ class PlaywrightBrowser:
 
         if user_data_dir:
             cmd.append(f"--user-data-dir={user_data_dir}")
+        else:
+            # 必须始终带独立 user-data-dir：机器上有用户日常 Edge/Chrome 实例时，
+            # 裸启动会把启动参数交给已有实例然后退出，remote-debugging-port 被
+            # 吞掉、CDP 永远不监听（doctor 实启验证 FAIL 的真根因）。
+            # fallback 目录按端口隔离：并行 Flow 各占一个 CDP 端口但都不传
+            # user-data-dir 时，共享目录会触发 Chromium 单例锁——后启动方把
+            # 启动参数转交给先启动方后退出，自己的 CDP 永不监听（一次并行
+            # 回归 9300/9330 两组整列环境故障的真根因）。
+            fallback_dir = Path(tempfile.gettempdir()) / f"bigbear-web-cli-profile-{port}"
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            cmd.append(f"--user-data-dir={fallback_dir}")
 
         # Launch browser as separate process (keeps running after python exits)
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(2)
+        # 固定 sleep(2) 在 Edge/Chrome 冷启动（首启 profile 初始化）下不够，
+        # CDP 未监听就连接会 ConnectionError。轮询就绪至多 20 秒。
+        cdp_ready = False
+        deadline = time.time() + 20
+        last_error: Exception | None = None
+        while time.time() < deadline:
+            try:
+                requests.get(f"http://127.0.0.1:{port}/json/version", timeout=2)
+                cdp_ready = True
+                break
+            except requests.RequestException as poll_error:
+                last_error = poll_error
+                time.sleep(0.5)
+        if not cdp_ready:
+            raise RuntimeError(
+                f"浏览器已启动但 CDP 端口 {port} 20 秒内未就绪: {last_error}"
+            )
 
         # Connect to the running browser via CDP
         cdp_url = self._get_cdp_url(f"127.0.0.1:{port}")

@@ -82,26 +82,36 @@ const TOOLS = [
   },
   {
     name: 'ledger_show',
-    description: '打印链路账本全表（每步状态/产物/备注）与下一个待办步骤',
+    description: '打印链路账本全表（每步状态/产物/备注）与下一个待办步骤。多链账本并存时必须传 chain',
     inputSchema: {
       type: 'object',
-      properties: { project_dir: { type: 'string' } },
+      properties: {
+        project_dir: { type: 'string' },
+        chain: { type: 'string', enum: ['api', 'web', 'app'], description: '链；省略时仅一份账本可自动定位' },
+      },
       required: ['project_dir'],
     },
-    run({ project_dir }) {
-      return runPython(project_dir, ledgerScript, ['show', '--project-dir', project_dir])
+    run({ project_dir, chain }) {
+      const args = ['show', '--project-dir', project_dir]
+      if (chain) args.push('--chain', chain)
+      return runPython(project_dir, ledgerScript, args)
     },
   },
   {
     name: 'ledger_next',
-    description: '返回链路下一个待办步骤 id 与名称（断点续跑入口）',
+    description: '返回链路下一个待办步骤 id 与名称（断点续跑入口）。多链账本并存时必须传 chain',
     inputSchema: {
       type: 'object',
-      properties: { project_dir: { type: 'string' } },
+      properties: {
+        project_dir: { type: 'string' },
+        chain: { type: 'string', enum: ['api', 'web', 'app'], description: '链；省略时仅一份账本可自动定位' },
+      },
       required: ['project_dir'],
     },
-    run({ project_dir }) {
-      return runPython(project_dir, ledgerScript, ['next', '--project-dir', project_dir])
+    run({ project_dir, chain }) {
+      const args = ['next', '--project-dir', project_dir]
+      if (chain) args.push('--chain', chain)
+      return runPython(project_dir, ledgerScript, args)
     },
   },
   {
@@ -116,11 +126,13 @@ const TOOLS = [
         artifacts: { type: 'array', items: { type: 'string' }, description: '要登记的产物相对路径' },
         note: { type: 'string' },
         force: { type: 'boolean', description: '豁免门禁（账本留痕），默认 false' },
+        chain: { type: 'string', enum: ['api', 'web', 'app'], description: '链；多链账本并存时必须传' },
       },
       required: ['project_dir', 'step', 'status'],
     },
-    run({ project_dir, step, status, artifacts = [], note = '', force = false }) {
+    run({ project_dir, step, status, artifacts = [], note = '', force = false, chain }) {
       const args = ['advance', '--step', step, '--status', status, '--project-dir', project_dir]
+      if (chain) args.push('--chain', chain)
       for (const artifact of artifacts) args.push('--artifact', artifact)
       if (note) args.push('--note', note)
       if (force) args.push('--force')

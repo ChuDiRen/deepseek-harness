@@ -23,12 +23,22 @@ import { access, constants, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join, resolve } from 'node:path'
 import { Config, deriveEnv, plainConfig, type BigbearConfig, type RawBigbearConfig } from './config.ts'
+import { buildLedgerTool } from './ledger-tool.ts'
+import { buildBrowserTool } from './browser-tool.ts'
+import { buildRunnerTool } from './runner-tool.ts'
 
 /** Loader namespace name for this plugin row. */
 export const name = 'bigbear-agents'
 
-/** Required host services. */
-export const inject = ['agentPresets', 'shellEnv']
+/**
+ * Required host services — only `tools`. The ledger tool is this plugin's
+ * minimal capability and every shipped profile mounts the tools service.
+ * Presets and shellEnv injection are optional enrichments: the acp profile has
+ * no agent-preset registry, and declaring it here would park the whole row
+ * pending forever (observed on the acp profile). Availability is probed in
+ * {@link apply} instead.
+ */
+export const inject = ['tools']
 
 export { Config }
 
@@ -38,6 +48,9 @@ interface HostContext {
   effect(dispose: () => unknown, name: string): void
   agentPresets: {
     register(definition: PresetDefinition): Promise<() => Promise<void>>
+  }
+  tools: {
+    register(definition: unknown): () => void
   }
   shellEnv: {
     register(contributor: {
@@ -49,6 +62,23 @@ interface HostContext {
   logger: {
     info(formatter: string, ...args: readonly unknown[]): void
     warn(formatter: string, ...args: readonly unknown[]): void
+  }
+}
+
+/**
+ * Structural view of the host's reflection service, used for non-strict
+ * availability lookups of services this plugin does not inject.
+ */
+interface ReflectHost {
+  /** Reflection and service-resolution service. */
+  readonly reflect?: {
+    /**
+     * Resolve one service by name.
+     * @param name - service name.
+     * @param strict - true (default) throws when absent; false yields undefined.
+     * @returns the service value, or undefined when absent and non-strict.
+     */
+    get(name: string, strict?: boolean): unknown
   }
 }
 
@@ -94,6 +124,22 @@ const IRON_LAWS_MARKER = '{{BIGBEAR_IRON_LAWS}}'
 
 /** Shared iron-law paragraph spliced into every persona at {@link IRON_LAWS_MARKER}. */
 const IRON_LAWS_PATH = join(PERSONAS_DIR, '_shared', 'iron-laws.md')
+
+/** Shared turn-contract paragraph spliced at {@link TURN_CONTRACT_MARKER}. */
+const TURN_CONTRACT_PATH = join(PERSONAS_DIR, '_shared', 'turn-contract.md')
+
+/**
+ * Turn contract for the chain-agnostic test-mode preset: the chain is decided
+ * at session time (see the persona's routing section), so this contract
+ * parameterizes the chain by conversation state instead of a splice placeholder.
+ */
+const TURN_CONTRACT_TEST_PATH = join(PERSONAS_DIR, '_shared', 'turn-contract-test.md')
+
+/** Per-persona marker replaced by the chain-substituted turn contract. */
+const TURN_CONTRACT_MARKER = '{{BIGBEAR_TURN_CONTRACT}}'
+
+/** Chain name placeholder inside the shared turn contract, substituted per preset. */
+const TURN_CONTRACT_CHAIN_PLACEHOLDER = '{{BIGBEAR_CHAIN}}'
 
 /**
  * Prompt variables the agent loop registers (`packages/core/agent-loop`):
@@ -217,25 +263,11 @@ function commonPlugins(skillDir: string): PresetRow[] {
 /** Preset roster in registration order; `persona` names `personas/<id>.md`. */
 const PRESETS: readonly { id: string, name: string, description: string, order: number, persona: string }[] = [
   {
-    id: 'bigbear-web',
-    name: 'Web 自动化',
-    description: '大熊工具箱 Web UI 全链路：页面采集→测试点→用例→编排→计划→执行→报告。',
+    id: 'bigbear-test',
+    name: '测试模式',
+    description: '大熊工具箱测试模式：Web / API / APP 三链全流程总控；按目标自动判定链路，走 采集→测试点→用例→编排→计划→执行→报告。',
     order: 5,
-    persona: 'bigbear-web.md',
-  },
-  {
-    id: 'bigbear-api',
-    name: 'API 自动化',
-    description: '大熊工具箱接口全链路：mitmproxy 录制→接口文档→用例→编排→计划→执行→报告。',
-    order: 6,
-    persona: 'bigbear-api.md',
-  },
-  {
-    id: 'bigbear-android',
-    name: 'APP 自动化',
-    description: '大熊工具箱安卓全链路：设备采集→测试点→用例→编排→计划；真机执行走 adb+AI 视觉驱动。',
-    order: 7,
-    persona: 'bigbear-android.md',
+    persona: 'bigbear-test.md',
   },
 ]
 
@@ -279,7 +311,7 @@ export function entryListProblem(rows: unknown, at = ''): string | undefined {
  * @param ctx - host Cordis context.
  * @param config - plain extension config.
  */
-function applyEnv(ctx: HostContext, config: BigbearConfig): void {
+function applyEnv(ctx: HostContext, shellEnv: HostContext['shellEnv'], config: BigbearConfig): void {
   const variables: Record<string, { description: string }> = {}
   const resolved: Record<string, string> = {}
   for (const [name, value] of deriveEnv(config)) {
@@ -288,7 +320,7 @@ function applyEnv(ctx: HostContext, config: BigbearConfig): void {
     variables[key] = { description: `Bigbear toolkit gateway value for ${name}` }
     resolved[key] = value
   }
-  ctx.shellEnv.register({
+  shellEnv.register({
     name: 'bigbear-agents',
     variables,
     resolve: () => resolved,
@@ -346,8 +378,44 @@ function assertNoUnresolvedPlaceholders(prefix: string, persona: string): void {
  */
 export async function apply(ctx: HostContext, config: RawBigbearConfig = {}): Promise<void> {
   const values = plainConfig(config)
-  applyEnv(ctx, values)
   const skillDir = await resolveSkillDir(values.toolkitDir)
+  // Host-plane typed tool: one registration per plugin row (duplicate names
+  // fail loudly in the registry). Registered unconditionally — this is the
+  // plugin's minimal capability. Bare call, matching the native tool rows
+  // (todo_write et al.); the row fiber's disposal unregisters it.
+  ctx.tools.register(buildLedgerTool(skillDir))
+  ctx.tools.register(buildBrowserTool())
+  ctx.tools.register(buildRunnerTool(skillDir))
+
+  // Optional enrichments, probed via the host's non-strict reflect lookup:
+  // profiles without the agent-preset registry (acp) or shell env still get
+  // the tool, and a missing service here is a capability cut, not a
+  // misconfiguration. Property access on a non-injected service throws in
+  // Cordis, so these services must come from `reflect.get(name, false)`.
+  const reflect = (ctx as HostContext & ReflectHost).reflect
+  const presets = reflect?.get('agentPresets', false) as HostContext['agentPresets'] | undefined
+  if (typeof presets?.register === 'function') {
+    const shellEnv = reflect?.get('shellEnv', false) as HostContext['shellEnv'] | undefined
+    if (typeof shellEnv?.register === 'function') applyEnv(ctx, shellEnv, values)
+    await registerPresets(ctx, presets, values, skillDir)
+  } else {
+    reflect?.get('logger', false)?.warn?.('bigbear-agents: host has no agentPresets service — presets and gateway env injection skipped (tool-only mode)')
+  }
+}
+
+/**
+ * Register the three bigbear presets with persona splicing and row validation.
+ * @param ctx - host Cordis context with agentPresets available.
+ * @param presets - the host preset registry resolved by the reflect lookup.
+ * @param values - unwrapped volatile row configuration.
+ * @param skillDir - resolved toolkit skill directory.
+ */
+async function registerPresets(
+  ctx: HostContext,
+  presets: HostContext['agentPresets'],
+  values: BigbearConfig,
+  skillDir: string,
+): Promise<void> {
   const ironLaws = await readIronLaws()
   for (const preset of PRESETS) {
     const personaTemplate = await readFile(join(PERSONAS_DIR, preset.persona), 'utf8')
@@ -363,10 +431,23 @@ export async function apply(ctx: HostContext, config: RawBigbearConfig = {}): Pr
         + 'the shared iron-law paragraph would not splice in',
       )
     }
-    // The two placeholders do not overlap, so the replaceAll order is free.
+    if (!personaTemplate.includes(TURN_CONTRACT_MARKER)) {
+      throw new Error(
+        `bigbear-agents: persona "${preset.persona}" lost its ${TURN_CONTRACT_MARKER} marker; `
+        + 'the shared turn contract would not splice in',
+      )
+    }
+    // The test-mode preset decides its chain at session time, so it splices
+    // the parameterized contract; the per-chain check does not apply there.
+    const turnContract = preset.id === 'bigbear-test'
+      ? await readFile(TURN_CONTRACT_TEST_PATH, 'utf8')
+      : (await readFile(TURN_CONTRACT_PATH, 'utf8'))
+        .replaceAll(TURN_CONTRACT_CHAIN_PLACEHOLDER, preset.id === 'bigbear-web' ? 'web' : preset.id === 'bigbear-api' ? 'api' : 'app')
+    // The placeholders do not overlap, so the replaceAll order is free.
     const prefix = personaTemplate
       .replaceAll(SKILL_DIR_PLACEHOLDER, skillDir)
       .replaceAll(IRON_LAWS_MARKER, ironLaws)
+      .replaceAll(TURN_CONTRACT_MARKER, turnContract)
     assertNoUnresolvedPlaceholders(prefix, preset.persona)
     const plugins: PresetRow[] = [
       {
@@ -393,7 +474,7 @@ export async function apply(ctx: HostContext, config: RawBigbearConfig = {}): Pr
     ]
     const rowProblem = entryListProblem(plugins, `bigbear preset ${preset.id}`)
     if (rowProblem !== undefined) throw new Error(rowProblem)
-    const dispose = await ctx.agentPresets.register({
+    const dispose = await presets.register({
       id: preset.id,
       name: preset.name,
       description: preset.description,

@@ -47,7 +47,7 @@ python "$LEDGER" show --project-dir "<项目根>"   # 全表 + 下一个待办
 python "$LEDGER" next --project-dir "<项目根>"   # 仅下一个待办
 ```
 
-账本文件：`<项目根>/AI-项目状态.json`。从 failed 步骤重跑：修好后 `advance --status done`（先过门禁）。
+账本文件按链分文件：`<项目根>/AI-项目状态.<chain>.json`（如 `AI-项目状态.web.json`）。**同一项目根可并存多条链的账本，互不覆写——绝不修改、备份或 --reset 其他链的账本文件**；旧版单文件 `AI-项目状态.json` 由 init 同链时自动收编。多链并存时所有命令都要显式 `--chain`（省略时若多本并存会直接报错，不会猜）。写操作自带文件锁与原子替换，并发安全。从 failed 步骤重跑：修好后 `advance --status done`（先过门禁）。
 
 ## 🚦 独立校验（CI / 快速复检）
 

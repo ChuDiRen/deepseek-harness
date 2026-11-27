@@ -90,6 +90,10 @@ def fake_agentscope():
             self.kwargs = kwargs
             self.name = kwargs.get("name", getattr(func, "__name__", "function"))
 
+    class _FakeReActConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.max_iters = kwargs.get('max_iters', 50)
+
     class FakeAgent:
         def __init__(self, **kwargs: Any) -> None:
             captured["agent_kwargs"].append(kwargs)
@@ -171,6 +175,7 @@ def fake_agentscope():
 
     mod_agent = fake_subattrs["agent"]
     mod_agent.Agent = FakeAgent  # type: ignore[attr-defined]
+    mod_agent.ReActConfig = _FakeReActConfig  # type: ignore[attr-defined]
     sys.modules["agentscope.agent"] = mod_agent
     backup_attrs["agent"] = getattr(real_pkg, "agent", None)
     real_pkg.agent = mod_agent  # type: ignore[attr-defined]
@@ -757,3 +762,26 @@ def test_run_streaming_registers_dynamic_functions(
 
     tools = fake_agentscope["toolkit_kwargs"][0]["tools"]
     assert any(getattr(tool, "name", "") == "run_dynamic_function" for tool in tools)
+
+
+def test_build_agent_react_config_max_iters(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_agentscope: dict[str, Any],
+) -> None:
+    """react_config.max_iters 默认 100，AIQE_MAX_ITERS 可覆盖。
+
+    agentscope 默认 50 次迭代在 web 链长流程上不够：详情目录阅读链实测被
+    EXCEED_MAX_ITERS 硬切，结果行没吐直接判协议缺失（一次并行回归 6 task）。
+    """
+    monkeypatch.setenv("AGENT_AI_API_KEY", "test-key-abc")
+    monkeypatch.delenv("AIQE_MAX_ITERS", raising=False)
+    from bigbear_test_runner.agent import build_agent
+
+    build_agent()
+    agent_kwargs = fake_agentscope["agent_kwargs"][-1]
+    assert agent_kwargs["react_config"].max_iters == 100
+
+    monkeypatch.setenv("AIQE_MAX_ITERS", "150")
+    build_agent()
+    agent_kwargs = fake_agentscope["agent_kwargs"][-1]
+    assert agent_kwargs["react_config"].max_iters == 150

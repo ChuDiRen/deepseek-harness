@@ -2,8 +2,12 @@
 """BigBear Web CLI - AI-powered browser control via Playwright CDP"""
 import argparse
 import os
+import subprocess
 import sys
+import threading
 import time
+
+import requests
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -183,7 +187,7 @@ def cmd_input(args):
         timer.record('AI元素识别', time.time() - t2)
 
         t3 = time.time()
-        actions.input_text(x, y, args.text)
+        actions.input_text(x, y, args.text, element_desc=args.element)
         timer.record('输入文本', time.time() - t3)
 
         print(f"[OK] 已在坐标 ({x:.1f}, {y:.1f}) 输入文本: {args.text}")
@@ -265,6 +269,170 @@ def cmd_close(args):
         print("[OK] 页面已关闭")
     else:
         print("[INFO] 没有打开的页面")
+
+
+def _listening_pids_by_port(port: int) -> list[str]:
+    """查某端口监听者的 PID。
+
+    Get-NetTCPConnection 读内核 TCP 表——本机 netstat 实测对 Edge 的
+    DevTools 监听 socket 不显示（Windows 26300），PowerShell CIM 查询是
+    唯一可靠判活源；查询失败时退回 netstat 兜底。
+    """
+    try:
+        result = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                "(Get-NetTCPConnection -LocalPort "
+                + str(port)
+                + " -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -gt 0 } "
+                + "| Select-Object -ExpandProperty OwningProcess)",
+            ],
+            capture_output=True,
+            timeout=15,
+        )
+        stdout = (result.stdout or b"").decode("utf-8", errors="replace")
+        pids = sorted({token for token in stdout.split() if token.isdigit() and int(token) > 0})
+        if pids:
+            return pids
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # 兜底：netstat（其他 Windows 版本上可用）
+    try:
+        netstat = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    stdout = (netstat.stdout or b"").decode("utf-8", errors="replace")
+    return sorted({
+        line.split()[-1]
+        for line in stdout.splitlines()
+        if f":{port} " in line and "LISTENING" in line and line.split()[-1].isdigit()
+    })
+
+
+def _kill_browser_by_port(port: int) -> bool:
+    """按 CDP 端口清掉浏览器，返回是否命中并杀干净。
+
+    判活以内核 socket 表为准（netstat LISTENING），进程枚举 API 在不同
+    解释器上下文可见性不稳定（实测 WMI/psutil 在 venv 子进程查不全）。
+    CDP Browser.close 只是优雅退出优先；close 后仍存活或 CDP 忙到无响应
+    时，taskkill /T /F 硬杀——探测失败不等于进程死了。
+    """
+    pids = _listening_pids_by_port(port)
+    if not pids:
+        return False
+
+    cdp_url = f"http://127.0.0.1:{port}/json/version"
+    try:
+        resp = requests.get(cdp_url, timeout=2)
+        ws_url = resp.json()["webSocketDebuggerUrl"]
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(ws_url)
+            session = browser.new_browser_cdp_session()
+            session.send("Browser.close")
+    except Exception:  # noqa: BLE001 - 优雅退出只是优先路径，硬杀兜底
+        pass
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not _listening_pids_by_port(port):
+            return True
+        time.sleep(0.5)
+
+    for pid in pids:
+        subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True, check=False)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not _listening_pids_by_port(port):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def cmd_kill(args):
+    """按 CDP 端口清理残留浏览器进程（close 只关页面，这个才收进程）。"""
+    port = getattr(args, "port", 9222) or 9222
+    if _kill_browser_by_port(port):
+        print(f"[OK] 已清理端口 {port} 上的浏览器进程")
+    else:
+        print(f"[INFO] 端口 {port} 没有残留浏览器进程")
+
+
+def cmd_doctor(args):
+    """Web 链执行环境一键体检：浏览器通道 / 网关配置 / CDP 端口 / 实启验证。
+
+    实测教训：执行层曾因裸名启动 chrome.exe（PATH 无 Chrome）整体瘫痪，
+    智能体现场排障 3 小时。此后 Web 链执行前先跑 doctor，一次把环境问题看完。
+    """
+    import socket
+
+    from .browser import PlaywrightBrowser, resolve_browser_executable
+
+    problems: list[str] = []
+
+    # ① 浏览器可执行文件
+    exe, source = resolve_browser_executable()
+    if exe:
+        print(f"[OK] 浏览器: {exe}（来源: {source}）")
+    else:
+        problems.append(f"浏览器: {source}")
+
+    # ② AI 网关配置
+    config = load_config()
+    if config.get("api_key"):
+        masked = str(config["api_key"])[:6] + "***"
+        print(f"[OK] AI 网关: base_url={config.get('base_url')} model={config.get('model')} key={masked}")
+    else:
+        problems.append(
+            "AI 网关: 缺 api_key（设 WEB_AUTOMATION_AI_API_KEY，或项目 .env 里配 WEB_AUTOMATION_AI_*）"
+        )
+
+    # ③ CDP 端口占用
+    port = getattr(args, "port", 9222)
+    sock = socket.socket()
+    sock.settimeout(0.5)
+    occupied = sock.connect_ex(("127.0.0.1", port)) == 0
+    sock.close()
+    if occupied:
+        print(f"[WARN] CDP 端口 {port} 已被占用（可能是残留浏览器；用 --port 换端口或清理进程）")
+    else:
+        print(f"[OK] CDP 端口 {port} 空闲")
+
+    # ④ 实启验证：真开一次浏览器连 CDP 再关掉。
+    # 连接层内部带重试且可能长时间不返回，用线程限时，超时按失败算。
+    if exe and not args.no_launch:
+        result_box: dict = {}
+
+        def _probe() -> None:
+            try:
+                browser = get_browser(args, auto_launch=True)
+                result_box["title"] = browser.page.title()
+                PlaywrightBrowser.reset_instance()
+                # reset_instance 只断开 CDP 连接；doctor 自己拉起的浏览器是
+                # detached 进程，不杀就永久残留一个空窗。端口原本空闲才杀，
+                # 避免误杀已在运行、别处正在使用的实例。
+                if not occupied:
+                    _kill_browser_by_port(port)
+            except Exception as e:  # noqa: BLE001 - 体检要把失败原因完整带回给调用方
+                result_box["error"] = str(e)
+
+        worker = threading.Thread(target=_probe, daemon=True)
+        worker.start()
+        worker.join(timeout=45)
+        if "title" in result_box:
+            print(f"[OK] 实启验证: CDP 连接成功（页面 title={result_box['title']!r}）")
+        elif "error" in result_box:
+            problems.append(f"实启验证失败: {result_box['error']}")
+        else:
+            problems.append("实启验证超时（45s）：浏览器启动或 CDP 连接挂住，检查浏览器进程与端口")
+
+    if problems:
+        for line in problems:
+            print(f"[FAIL] {line}")
+        return 2
+    print("[OK] Web 链执行环境就绪")
+    return 0
 
 
 def cmd_get(args):
@@ -460,6 +628,13 @@ def main():
     # close command
     close_parser = subparsers.add_parser("close", help="关闭浏览器")
 
+    # kill command
+    kill_parser = subparsers.add_parser("kill", help="按 CDP 端口杀掉残留浏览器进程")
+
+    # doctor command
+    doctor_parser = subparsers.add_parser("doctor", help="Web 链执行环境体检（浏览器/网关/端口/实启验证）")
+    doctor_parser.add_argument("--no-launch", action="store_true", help="跳过实启验证（只查配置与端口）")
+
     # batch command
     batch_parser = subparsers.add_parser("batch", help="批量并行输入/点击")
     batch_parser.add_argument("instructions", nargs="+", help="批量指令，格式: click 描述 | input 描述::值 ...")
@@ -491,6 +666,10 @@ def main():
         cmd_screenshot(args)
     elif args.command == "close":
         cmd_close(args)
+    elif args.command == "kill":
+        cmd_kill(args)
+    elif args.command == "doctor":
+        sys.exit(cmd_doctor(args))
     elif args.command == "get":
         cmd_get(args)
     elif args.command == "batch":

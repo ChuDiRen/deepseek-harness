@@ -28152,6 +28152,7 @@ var name = "dsh-automation";
 var inject = [
   "storageDomain",
   "agents",
+  "subagents",
   "sessions",
   "workspaceRegistry",
   "agentDefaultModel",
@@ -28252,9 +28253,16 @@ async function apply(ctx, rawConfig) {
       await service.dispose();
     };
     try {
+      const isRoot = (agent) => {
+        try {
+          return ctx.subagents.rootOf(agent) === agent;
+        } catch {
+          return false;
+        }
+      };
       const mountTools = (agent) => {
         if (!alive || agentTools.has(String(agent.id)) || service.ownsSession(String(agent.id))) return;
-        if (!ctx.agents.roots().includes(agent)) return;
+        if (!isRoot(agent)) return;
         try {
           if (service.ownsSession(String(agent.id), readSessionEvents(agent.session))) return;
         } catch (error62) {
@@ -28267,7 +28275,9 @@ async function apply(ctx, rawConfig) {
         );
         agentTools.set(String(agent.id), dispose);
       };
-      for (const agent of ctx.agents.roots()) mountTools(agent);
+      for (const agent of ctx.agents.list()) {
+        if (isRoot(agent)) mountTools(agent);
+      }
       stopCreated = ctx.on("agent/created", ({ agent }) => {
         mountTools(agent);
       });

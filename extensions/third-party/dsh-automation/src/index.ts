@@ -10,7 +10,7 @@ import { readSessionEvents } from './session-events.ts'
 
 export const name = 'dsh-automation'
 export const inject = [
-  'storageDomain', 'agents', 'sessions', 'workspaceRegistry', 'agentDefaultModel',
+  'storageDomain', 'agents', 'subagents', 'sessions', 'workspaceRegistry', 'agentDefaultModel',
   'agentPresets', 'tools', 'connection', 'settings', 'webServer',
 ]
 
@@ -124,10 +124,19 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
     }
 
     try {
+      // 0.2.x moved live subagent lineage into the subagent runtime: a root is
+      // an agent that resolves to itself, and a delegated-but-unmanaged agent
+      // (rootOf throws) is not a root. Any subagent runtime failure withholds
+      // management tools rather than mounting on the wrong tree.
+      const isRoot = (agent: any): boolean => {
+        try { return ctx.subagents.rootOf(agent) === agent } catch {
+          return false
+        }
+      }
       const mountTools = (agent: any): void => {
         if (!alive || agentTools.has(String(agent.id))
           || service.ownsSession(String(agent.id))) return
-        if (!ctx.agents.roots().includes(agent)) return
+        if (!isRoot(agent)) return
         try {
           if (service.ownsSession(String(agent.id), readSessionEvents(agent.session))) return
         } catch (error: unknown) {
@@ -140,7 +149,9 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
         )
         agentTools.set(String(agent.id), dispose)
       }
-      for (const agent of ctx.agents.roots()) mountTools(agent)
+      for (const agent of ctx.agents.list()) {
+        if (isRoot(agent)) mountTools(agent)
+      }
       stopCreated = ctx.on('agent/created', ({ agent }: any) => { mountTools(agent) })
       stopDisposed = ctx.on('agent/disposed', ({ agent }: any) => { agentTools.delete(String(agent.id)) })
       stopApproval = ctx.on('tools/pre-execute', async (exec: any, next: () => Promise<any>) => {

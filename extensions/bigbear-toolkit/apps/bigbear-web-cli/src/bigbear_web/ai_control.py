@@ -27,6 +27,38 @@ class AIControl:
         self.model = model
         self._load_prompts()
 
+    @staticmethod
+    def _extract_json(text: str):
+        """从 AI 响应文本多级提取 JSON 对象；全失败返回 None。
+
+        实测教训：只认 ```json\\n fence 时，模型回 ```JSON、```\\r\\n 或
+        裸 JSON 混文本都会炸成「AI响应格式错误」（外层重试十次也撞同一
+        解析缺陷）。四级兜底：宽松 fence → 整体解析 → 首个平衡 {..} 块
+        → 首个平衡 [..] 块。
+        """
+        fenced = re.search(r"```(?:[A-Za-z]*)[ \t]*\r?\n(.*?)```", text, re.DOTALL)
+        candidates = []
+        if fenced:
+            candidates.append(fenced.group(1))
+        candidates.append(text)
+        for candidate in candidates:
+            try:
+                return json.loads(candidate.strip())
+            except Exception:
+                pass
+        decoder = json.JSONDecoder()
+        for opening in ("{", "["):
+            start = text.find(opening)
+            while start != -1:
+                try:
+                    value, _ = decoder.raw_decode(text[start:])
+                    if isinstance(value, (dict, list)):
+                        return value
+                except ValueError:
+                    pass
+                start = text.find(opening, start + 1)
+        return None
+
     def _load_prompts(self):
         """从文件加载提示词模板"""
         prompts_dir = Path(__file__).parent / "prompts"
@@ -41,6 +73,29 @@ class AIControl:
         for key, value in kwargs.items():
             result = result.replace(f"{{{key}}}", str(value))
         return result
+
+    @staticmethod
+    def _resolve_bbox(bbox, width: float, height: float) -> tuple[float, float, float, float] | None:
+        """把 AI 返回的 bbox 解析为截图像素坐标并 clamp 进图内。
+
+        prompt 约定 bbox 用截图像素坐标（force-device-scale-factor=1 时
+        截图与视口 CSS 像素 1:1）。历史上这里错把像素值当 0-1000 千分比
+        再乘 width/1000，坐标被放大近两倍导致全链点击偏移（点相邻标签、
+        input 点击落空）。clamp 只防 AI 偶发越界，不做坐标系换算。
+        """
+        if isinstance(bbox, list) and len(bbox) == 1 and isinstance(bbox[0], list):
+            bbox = bbox[0]
+        if not (isinstance(bbox, list) and len(bbox) >= 4):
+            return None
+        try:
+            x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+        except (TypeError, ValueError):
+            return None
+        x1 = max(0.0, min(x1, width))
+        x2 = max(0.0, min(x2, width))
+        y1 = max(0.0, min(y1, height))
+        y2 = max(0.0, min(y2, height))
+        return x1, y1, x2, y2
 
     def find_element(self, image_base64: str, original_image: Image.Image,
                      element_info: str, element_info_enhanced: str = "",
@@ -113,40 +168,18 @@ class AIControl:
                 ai_response = json.loads(completion.model_dump_json())['choices'][0]['message']['content']
                 logger.debug("AI响应文本：{}", ai_response)
 
-                pattern = r'```json\n(.*?)```'
-                match = re.search(pattern, ai_response, re.DOTALL)
-
-                if match:
-                    json_content = match.group(1)
-                else:
-                    try:
-                        json_content = json.dumps(json.loads(ai_response), ensure_ascii=False)
-                    except:
-                        json_content = None
+                result = self._extract_json(ai_response)
 
                 step_times['JSON解析'] = time.time() - parse_start
 
-                if json_content:
+                if isinstance(result, dict):
                     parse_start2 = time.time()
-                    result = json.loads(json_content)
 
                     if result.get('found', False):
-                        bbox = result.get('bbox', [])
-
-                        if isinstance(bbox, list) and len(bbox) == 1 and isinstance(bbox[0], list):
-                            bbox = bbox[0]
-
-                        if len(bbox) >= 4:
+                        resolved = self._resolve_bbox(result.get('bbox', []), original_width, original_height)
+                        if resolved is not None:
                             norm_start = time.time()
-                            scale_x = original_width / 1000
-                            scale_y = original_height / 1000
-
-                            x1, y1, x2, y2 = (
-                                bbox[0] * scale_x,
-                                bbox[1] * scale_y,
-                                bbox[2] * scale_x,
-                                bbox[3] * scale_y
-                            )
+                            x1, y1, x2, y2 = resolved
                             center_x = (x1 + x2) / 2
                             center_y = (y1 + y2) / 2
 
@@ -250,21 +283,10 @@ class AIControl:
             ai_response = json.loads(completion.model_dump_json())['choices'][0]['message']['content']
             logger.debug("AI响应文本：{}", ai_response)
 
-            pattern = r'```json\n(.*?)```'
-            match = re.search(pattern, ai_response, re.DOTALL)
-
-            if match:
-                json_content = match.group(1)
-            else:
-                try:
-                    json_content = json.dumps(json.loads(ai_response), ensure_ascii=False)
-                except:
-                    json_content = None
-
-            if not json_content:
+            result = self._extract_json(ai_response)
+            if not isinstance(result, dict):
                 raise Exception("AI响应JSON解析失败")
 
-            result = json.loads(json_content)
             elements_result = result.get('elements', [])
 
             # 构建结果映射
@@ -272,16 +294,9 @@ class AIControl:
             for elem_result in elements_result:
                 name = elem_result.get('name', '')
                 if elem_result.get('found', False):
-                    bbox = elem_result.get('bbox', [])
-                    if len(bbox) >= 4:
-                        scale_x = original_width / 1000
-                        scale_y = original_height / 1000
-                        x1, y1, x2, y2 = (
-                            bbox[0] * scale_x,
-                            bbox[1] * scale_y,
-                            bbox[2] * scale_x,
-                            bbox[3] * scale_y
-                        )
+                    resolved = self._resolve_bbox(elem_result.get('bbox', []), original_width, original_height)
+                    if resolved is not None:
+                        x1, y1, x2, y2 = resolved
                         results_map[name] = ((x1 + x2) / 2, (y1 + y2) / 2)
 
             # 按原始顺序返回结果
@@ -375,47 +390,27 @@ class AIControl:
             ai_response = json.loads(completion.model_dump_json())['choices'][0]['message']['content']
             logger.debug("AI响应文本：{}", ai_response)
 
-            pattern = r'```json\n(.*?)```'
-            match = re.search(pattern, ai_response, re.DOTALL)
+            result = self._extract_json(ai_response)
 
-            if match:
-                json_content = match.group(1)
-            else:
-                try:
-                    json_content = json.dumps(json.loads(ai_response), ensure_ascii=False)
-                except:
-                    json_content = None
-
-            if json_content:
-                result = json.loads(json_content)
-
+            if result is not None:
                 if isinstance(result, list):
                     if len(result) >= 2:
                         bbox = result[0]
                         content = result[1]
                         result = {"bbox": bbox, "content": content}
                     else:
-                        raise Exception("AI响应格式错误")
+                        result = None
 
-                bbox = result.get('bbox', [])
+                if result is not None:
+                    resolved = self._resolve_bbox(result.get('bbox', []), original_width, original_height)
+                    if resolved is not None:
+                        x1, y1, x2, y2 = resolved
+                        result['bbox'] = [int(x1), int(y1), int(x2), int(y2)]
+                        logger.debug("区域定位成功: bbox={}", result['bbox'])
+                        return result
 
-                if isinstance(bbox, list) and len(bbox) == 1 and isinstance(bbox[0], list):
-                    bbox = bbox[0]
-
-                if len(bbox) >= 4:
-                    scale_x = original_width / 1000
-                    scale_y = original_height / 1000
-                    x1, y1, x2, y2 = (
-                        bbox[0] * scale_x,
-                        bbox[1] * scale_y,
-                        bbox[2] * scale_x,
-                        bbox[3] * scale_y
-                    )
-                    result['bbox'] = [int(x1), int(y1), int(x2), int(y2)]
-                    logger.debug("区域定位成功: bbox={}", result['bbox'])
-                    return result
-
-            raise Exception("AI响应格式错误")
+            # 提取/坐标不足：带响应片段抛出，外层调用方按片段诊断
+            raise Exception(f"AI响应缺少可用 bbox，响应片段: {ai_response[-200:]}")
 
         except Exception as e:
             logger.debug("内容识别错误: {}", e)
@@ -483,23 +478,10 @@ class AIControl:
             ai_response = json.loads(completion.model_dump_json())['choices'][0]['message']['content']
             logger.debug("AI响应文本：{}", ai_response)
 
-            pattern = r'```json\n(.*?)```'
-            match = re.search(pattern, ai_response, re.DOTALL)
+            result = self._extract_json(ai_response)
 
-            if match:
-                json_content = match.group(1)
-            else:
-                try:
-                    json_content = json.dumps(json.loads(ai_response), ensure_ascii=False)
-                except Exception:
-                    json_content = None
-
-            if json_content:
-                result = json.loads(json_content)
-
+            if isinstance(result, dict):
                 # 容忍 AI 漏掉 description 字段（不要因为字段缺失抛错）
-                if not isinstance(result, dict):
-                    return {"description": {}}
                 if "description" not in result:
                     return {"description": {}}
 
@@ -512,7 +494,9 @@ class AIControl:
                 logger.debug("区域描述成功: {}", result["description"])
                 return result
 
-            raise Exception("AI响应格式错误")
+            # 描述类失败不炸：返回空描述让调用方继续，不阻断链路
+            logger.debug("区域描述响应无可解析 JSON，返回空描述兜底")
+            return {"description": {}}
 
         except Exception as e:
             logger.debug("区域描述错误: {}", e)

@@ -4,6 +4,8 @@ declare module '@deepseek-ai/cordis' {
   export interface Context {
     readonly agent?: any
     readonly agents: any
+    /** 0.2.x subagent runtime: live lineage ownership (`rootOf(agent) === agent` classifies roots). */
+    readonly subagents: { rootOf(agent: unknown): unknown }
     readonly agentDefaultModel: any
     readonly agentPresets: any
     readonly sessions: any

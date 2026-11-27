@@ -6,6 +6,7 @@ test('snapshot marks archived run Sessions so the client never offers a broken o
   let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<unknown>) | undefined
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const service = {
     snapshot: async () => ({
@@ -55,6 +56,7 @@ test('snapshot exposes the complete durable model target to the Web client', asy
   let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<unknown>) | undefined
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const service = {
     snapshot: async () => ({
@@ -114,6 +116,7 @@ test('mark-read RPC is loopback-only and propagates scoped service calls and can
         },
       },
     },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const calls: Array<{ scope: unknown; runId: string; signal: AbortSignal | undefined }> = []
   const service = {
@@ -171,6 +174,7 @@ test('archive-run and delete-run RPCs propagate scoped service calls', async () 
         },
       },
     },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const calls: Array<{ method: string; scope: unknown; runId: string }> = []
   const service = {
@@ -205,6 +209,7 @@ test('RPC schedule inputs are strict JSON contracts and do not coerce strings or
   let createCalls = 0
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const service = { create: async () => { createCalls += 1; return { id: 'created', revision: 1 } } }
   registerAutomationRpc(ctx as never, service as never)
@@ -232,6 +237,7 @@ test('create RPC preserves omitted, pinned, and explicit live-global model targe
   const calls: unknown[] = []
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const service = {
     create: async (_scope: unknown, input: unknown) => {
@@ -293,6 +299,7 @@ test('update RPC replaces editable fields behind an expected revision guard', as
   const calls: Array<{ scope: unknown; id: string; input: unknown; signal: AbortSignal | undefined }> = []
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const service = {
     update: async (scope: unknown, id: string, input: unknown, signal?: AbortSignal) => {
@@ -340,6 +347,7 @@ test('settings-update validates ranges and forwards scoped policy writes', async
   let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<unknown>) | undefined
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const calls: Array<{ scope: unknown; next: unknown }> = []
   const service = {
@@ -374,6 +382,7 @@ test('run-now forwards the manual run mode and rejects unknown modes', async () 
   let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<unknown>) | undefined
   const ctx = {
     connection: { rpc: { handle: (_channel: string, value: typeof handler) => { handler = value; return async () => {} } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) },
   }
   const calls: Array<{ scope: unknown; id: string; options: unknown }> = []
   const service = {
@@ -426,7 +435,8 @@ test('resolution endpoints forward workspace scope and cancellation through loop
   const calls: unknown[] = []
   const ctx = { connection: { rpc: { handle: (_channel: string, callback: typeof handler, options: unknown) => {
     assert.deepEqual(options, { authority: 'loopback' }); handler = callback; return async () => {}
-  } } } }
+  } } },
+    inject: (_services: readonly string[], apply: (scoped: never) => void) => { apply(ctx as never) } }
   const service = Object.fromEntries(['readRun', 'confirmRun', 'retryRun'].map(method => [method,
     async (scope: unknown, runId: string, signal: AbortSignal) => { calls.push([method, scope, runId, signal]); return { id: runId } },
   ]))

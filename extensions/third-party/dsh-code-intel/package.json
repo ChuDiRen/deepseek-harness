@@ -60,13 +60,13 @@
     "web-tree-sitter": "0.26.12"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.1 <5",
-    "@deepseek-ai/dsh-credentials": ">=0.1.0-rc.6 <0.2.0",
-    "@deepseek-ai/dsh-fs": ">=0.1.0-rc.6 <0.2.0",
-    "@deepseek-ai/dsh-jobs": ">=0.1.0-rc.6 <0.2.0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.1.0-rc.6 <0.2.0",
-    "@deepseek-ai/dsh-tools": ">=0.1.0-rc.6 <0.2.0",
-    "@deepseek-ai/schemastery": ">=3.18.1-rc.4 <4"
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-credentials": "*",
+    "@deepseek-ai/dsh-fs": "*",
+    "@deepseek-ai/dsh-jobs": "*",
+    "@deepseek-ai/dsh-system-prompt": "*",
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/schemastery": "*"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",

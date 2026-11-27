@@ -87,7 +87,7 @@ def test_app_case_renders_steps_and_expected() -> None:
     plan = plan_loader.Plan(id="plan-001", name="安卓回归")
     flow = plan_loader.Flow(id="flow-001", title="登录流程", tasks=[_app_task()])
     task = _app_task()
-    rendered = prompt_builder._render_case(task)
+    rendered = prompt_builder._render_case(task, {"existing": "vars"})
     assert "执行步骤:" in rendered
     assert "1. 启动应用" in rendered
     assert "- 登录成功" in rendered

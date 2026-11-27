@@ -55,6 +55,7 @@ def build_agent(
         project:plan_loader 已解析的项目数据。动态函数工具自行提取启用函数和环境。
     """
     from agentscope.agent import Agent
+    from agentscope.agent import ReActConfig
     from agentscope.credential import DashScopeCredential
     from agentscope.model import DashScopeChatModel
     from agentscope.permission import PermissionContext, PermissionMode
@@ -116,6 +117,10 @@ def build_agent(
         model=model,
         toolkit=toolkit,
         state=state,
+        # agentscope 默认 50 次迭代对 web 链长流程不够——详情目录阅读链实测
+        # 动作 40+ 步被硬切（EXCEED_MAX_ITERS），结果行没吐直接判协议缺失。
+        # AIQE_MAX_ITERS 允许按链调；任务本身另有 AIQE_TASK_TIMEOUT_S 超时兜底。
+        react_config=ReActConfig(max_iters=int(os.environ.get("AIQE_MAX_ITERS", "100") or 100)),
     )
 
 

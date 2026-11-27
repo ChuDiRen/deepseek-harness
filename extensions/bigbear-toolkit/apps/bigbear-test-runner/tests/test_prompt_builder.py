@@ -25,8 +25,9 @@ def _context(task: plan_loader.Task):
 def test_system_prompt_contains_runtime_and_extra() -> None:
     result = prompt_builder.build_system_prompt("关注异常路径")
 
-    assert "华测 AIQE" in result
-    assert "每次只执行一个 Task" in result
+    assert "大熊工具箱" in result
+    assert "[task-result]" in result  # 输出协议必须在 system prompt 前置
+    assert "一次只执行当前消息里的一个 Task" in result
     assert "当前运行环境" in result
     assert "关注异常路径" in result
     if platform.system() == "Windows":
@@ -72,7 +73,8 @@ def test_web_task_message_has_input_detail_and_output_contract() -> None:
     assert "`response.token`" in message
     assert "`Token`" in message
     assert "[task-result]" in message
-    assert "-s=aiqe-test-0" in message
+    assert "bigbear-web-cli" in message
+    assert "会话标识 aiqe-test-0" in message
     assert "不要关闭浏览器" in message
     assert "chrome001" in message
 
@@ -162,3 +164,25 @@ def test_api_task_renders_request_detail() -> None:
     assert "https://example.com/login" in message
     assert '"method": "POST"' in message
     assert "code = 200" in message
+
+
+def test_case_steps_render_context_variables() -> None:
+    """用例步骤/预期里的双花括号变量按上下文渲染，缺变量保底原样不炸。"""
+    task = plan_loader.Task(
+        title="访问首页",
+        type=plan_loader.CaseType.WEB,
+        source_id="case-url",
+        case={
+            "case_precondition": "服务已启动",
+            "case_content": {
+                "steps": ["打开 {{ URL }} 首页", "点击排行榜第一行"],
+                "expected": ["页面标题包含 读书屋", "{{ 缺失变量 }} 显示正常"],
+            },
+        },
+    )
+
+    rendered = prompt_builder._render_case(task, {"URL": "http://127.0.0.1:18001"})
+
+    assert "打开 http://127.0.0.1:18001 首页" in rendered
+    assert "{{ URL }}" not in rendered
+    assert "{{ 缺失变量 }} 显示正常" in rendered  # 渲染失败保底原样

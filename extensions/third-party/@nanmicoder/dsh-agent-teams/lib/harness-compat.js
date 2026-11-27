@@ -45,21 +45,11 @@ export function sessionOwnEvents(session) {
 }
 /** Install before the first request, including cold resume, with HMR cleanup. */
 export function installContinuableMemberSetup(ctx, setup) {
-    const runtime = boundary(ctx.subagents);
-    if (typeof runtime.registerContinuableSetup === 'function') {
-        // Upstream owns this registration with this.ctx.effect. Cordis resolves
-        // that ctx to the accessing plugin, so its disposal revokes installations
-        // even while the subagents service and child Agents remain live.
-        runtime.registerContinuableSetup.call(ctx.subagents, (childCtx) => {
-            if (childCtx.agent === undefined)
-                return unsupported('legacy setup lacks child Agent');
-            return setup(childCtx, childCtx.agent);
-        });
-        return;
-    }
-    if ((typeof runtime[hostPromptQueue] !== 'function' && typeof runtime[hostPromptDeliver] !== 'function') || typeof runtime.sendMessage !== 'function') {
-        return unsupported('missing continuable setup and modern host queue');
-    }
+    // 0.2.x removed SubagentRuntime.registerContinuableSetup and the
+    // queuePrompt/deliverPrompt internal symbols: every child publication is
+    // observed through agent/created instead, which this compat seam already
+    // uses for startup admission. The setup callback self-classifies members
+    // (non-member children install nothing), so blanket admission is safe.
     const installed = new WeakSet();
     const active = new Set();
     ctx.effect(() => {
@@ -153,7 +143,9 @@ export function guardSubagentDelivery(ctx, isRetired) {
     const queue = host[hostPromptQueue];
     const deliver = host[hostPromptDeliver];
     const send = host.sendMessage;
-    if (typeof legacy !== 'function' && ((typeof queue !== 'function' && typeof deliver !== 'function') || typeof send !== 'function')) {
+    // 0.2.x exposes exactly one public delivery seam (sendMessage); each
+    // wrapper below installs only for the seams this Harness generation has.
+    if (typeof legacy !== 'function' && typeof queue !== 'function' && typeof deliver !== 'function' && typeof send !== 'function') {
         return unsupported('cannot install complete retired-member guard');
     }
     ctx.effect(() => {

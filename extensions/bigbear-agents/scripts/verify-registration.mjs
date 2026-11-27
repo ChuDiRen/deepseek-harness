@@ -5,7 +5,7 @@
  *
  * Checks the usability contract, not internals:
  * - `apply()` activates without throwing;
- * - the three preset ids (bigbear-web / bigbear-api / bigbear-android) register;
+ * - the test-mode preset id (bigbear-test) registers;
  * - each persona row's prefix has the toolkit skill directory substituted for
  *   `{{BIGBEAR_SKILL_DIR}}` (no placeholder left) and keeps the agent's
  *   distinctive opening line;
@@ -36,10 +36,8 @@ if (!existsSync(libEntry)) {
 
 const registered = []
 const shellEnvContributors = []
-const ctx = {
-  effect(dispose, label) {
-    if (typeof dispose !== 'function') note(`effect "${label}" did not receive a disposer function`)
-  },
+const registeredTools = []
+const reflectRegistry = {
   agentPresets: {
     async register(definition) {
       registered.push(definition)
@@ -56,6 +54,24 @@ const ctx = {
     info() {},
     warn() {},
   },
+}
+const ctx = {
+  effect(dispose, label) {
+    if (typeof dispose !== 'function') note(`effect "${label}" did not receive a disposer function`)
+  },
+  reflect: {
+    get(name, strict) {
+      if (strict === false) return reflectRegistry[name]
+      return reflectRegistry[name]
+    },
+  },
+  tools: {
+    register(definition) {
+      registeredTools.push(definition)
+      return () => {}
+    },
+  },
+  logger: reflectRegistry.logger,
 }
 
 let mod
@@ -80,8 +96,16 @@ if (typeof mod.apply === 'function') {
   const withMcp = []
   const mcpCtx = {
     effect() {},
-    agentPresets: { async register(definition) { withMcp.push(definition); return async () => {} } },
-    shellEnv: { register() { return () => {} } },
+    reflect: {
+      get(name) {
+        if (name === 'agentPresets') {
+          return { async register(definition) { withMcp.push(definition); return async () => {} } }
+        }
+        if (name === 'shellEnv') return { register() { return () => {} } }
+        return undefined
+      },
+    },
+    tools: { register() { return () => {} } },
     logger: { info() {}, warn() {} },
   }
   try {
@@ -91,21 +115,19 @@ if (typeof mod.apply === 'function') {
   }
   const rows = withMcp.flatMap((preset) => preset.plugins ?? [])
   const mcpRows = rows.filter((row) => row?.name === '@deepseek-ai/dsh-mcp-client')
-  if (mcpRows.length !== 3) {
-    note(`enableMcp=true mounted ${mcpRows.length} mcp-client rows, expected 3`)
+  if (mcpRows.length !== 1) {
+    note(`enableMcp=true mounted ${mcpRows.length} mcp-client rows, expected 1`)
   } else if (mcpRows.some((row) => row.config?.serverName !== 'bigbear' || row.config?.transport !== 'stdio')) {
     note('mcp-client row config is not bigbear/stdio')
   }
 }
 
-const expectedIds = ['bigbear-web', 'bigbear-api', 'bigbear-android']
+const expectedIds = ['bigbear-test']
 if (registered.length !== expectedIds.length) {
   note(`registered ${registered.length} presets, expected ${expectedIds.length}`)
 }
 const openers = {
-  'bigbear-web': 'Web UI 自动化测试工程师',
-  'bigbear-api': '接口自动化测试工程师',
-  'bigbear-android': 'APP（Android）UI 自动化测试工程师',
+  'bigbear-test': '测试模式总控智能体',
 }
 for (const id of expectedIds) {
   const preset = registered.find((definition) => definition.id === id)
@@ -154,6 +176,43 @@ if (shellEnvContributors.length !== 1) {
   note(`registered ${shellEnvContributors.length} shellEnv contributors, expected 1`)
 } else if (shellEnvContributors[0].name !== 'bigbear-agents') {
   note(`shellEnv contributor name is ${JSON.stringify(shellEnvContributors[0].name)}, expected "bigbear-agents"`)
+}
+
+// 宿主工具三件套：恰好注册三次，契约字段齐全（动作枚举 + execute 可调）。
+const EXPECTED_TOOLS = ['bigbear_ledger', 'bigbear_browser', 'bigbear_runner']
+if (registeredTools.length !== EXPECTED_TOOLS.length) {
+  note(`registered ${registeredTools.length} tools, expected ${EXPECTED_TOOLS.length}`)
+}
+const toolNames = registeredTools.map((tool) => tool?.name)
+for (const expectedName of EXPECTED_TOOLS) {
+  const tool = registeredTools.find((candidate) => candidate?.name === expectedName)
+  if (!tool) {
+    note(`tool ${expectedName} not registered (got ${JSON.stringify(toolNames)})`)
+    continue
+  }
+  const enumValues = tool?.parameters?.properties?.action?.enum
+  if (!Array.isArray(enumValues) || enumValues.length === 0) {
+    note(`tool ${expectedName} parameters lack the action enum`)
+  }
+  if (typeof tool?.execute !== 'function') note(`tool ${expectedName} has no execute()`)
+  if (typeof tool?.presentCall !== 'function') note(`tool ${expectedName} has no presentCall()`)
+}
+
+// tools-only 降级：无 agentPresets 的宿主（acp profile）应只注册工具、不抛错。
+try {
+  const toolsOnly = []
+  const bareCtx = {
+    effect() {},
+    tools: { register(definition) { toolsOnly.push(definition); return () => {} } },
+  }
+  await mod.apply(bareCtx, {})
+  const toolsOnlyNames = toolsOnly.map((tool) => tool?.name)
+  const missing = EXPECTED_TOOLS.filter((name) => !toolsOnlyNames.includes(name))
+  if (missing.length > 0) {
+    note(`tools-only apply registered ${toolsOnly.length} tool(s), missing ${missing.join(', ')}`)
+  }
+} catch (error) {
+  note(`tools-only apply threw: ${error?.stack ?? error}`)
 }
 
 if (problems.length > 0) {

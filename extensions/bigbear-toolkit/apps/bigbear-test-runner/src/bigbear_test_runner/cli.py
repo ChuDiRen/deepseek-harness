@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
+import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -131,12 +135,146 @@ def build_parser() -> argparse.ArgumentParser:
             "<project-dir>/AI-自动化测试报告/<plan-id>/<时间-运行ID>/。"
         ),
     )
+
+    # 后台执行模式：全量计划动辄几十分钟，同步跑会占死智能体会话回合，
+    # 且宿主进程退出会连坐 runner。submit 脱离进程组后台跑，status 查询进度。
+    parser.add_argument(
+        "--submit",
+        action="store_true",
+        help=(
+            "以后台脱离进程提交本次执行,立即返回(日志与提交清单路径打印到 stdout)。"
+            "用 --status 查询进度。"
+        ),
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="查询该计划最近一次运行的进度(不执行),配合 --project-dir/--plan-id 使用。",
+    )
+    parser.add_argument(
+        "--workers",
+        default=None,
+        type=int,
+        metavar="N",
+        help="Flow 级并行 worker 数(xdist);设置后覆盖计划的 serial/parallel 策略。",
+    )
     return parser
+
+
+def _report_root(project_dir: Path, plan_id: str) -> Path:
+    return project_dir / "AI-自动化测试报告" / plan_id
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    """查询计划最近一次运行的进度：run 目录即状态源，零额外状态文件。
+
+    - batch_result.json 存在 → finished（附通过统计）
+    - 否则 running/进行中（心跳 = 目录内最新文件 mtime，task-results 计数）
+    - 从未运行 → 明确说没跑过
+    """
+    project_dir = Path(args.project_dir).resolve()
+    root = _report_root(project_dir, args.plan_id)
+    if not root.is_dir():
+        print(f"NO-RUN 该计划从未执行过: {root}")
+        return 1
+    runs = sorted(p for p in root.iterdir() if p.is_dir())
+    if not runs:
+        print(f"NO-RUN 报告目录存在但没有运行记录: {root}")
+        return 1
+    latest = runs[-1]
+    print(f"RUN {latest.name}")
+    batch = latest / "batch_result.json"
+    if batch.exists():
+        try:
+            data = json.loads(batch.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"FINISHED batch_result.json 不可解析: {e}")
+            return 0
+        passed = failed = 0
+        for flow in data.get("flows", []):
+            for task in flow.get("tasks", []):
+                if str(task.get("status", "")).upper() == "PASS":
+                    passed += 1
+                else:
+                    failed += 1
+        print(
+            f"FINISHED {passed} PASS / {failed} FAIL（exit_code={data.get('pytest_exit_code')}，"
+            f"finished_at={data.get('finished_at')}）"
+        )
+        print(f"BATCH {batch}")
+        return 0
+    task_results = latest / "task-results"
+    count = len(list(task_results.glob("*.json"))) if task_results.is_dir() else 0
+    mtimes = [p.stat().st_mtime for p in latest.rglob("*") if p.is_file()]
+    heartbeat = (
+        time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(max(mtimes))) if mtimes else "无文件"
+    )
+    print(f"RUNNING task-results={count} 个；最近活动: {heartbeat}（目录 {latest}）")
+    stale_s = time.time() - max(mtimes) if mtimes else None
+    if stale_s is not None and stale_s > 900:
+        print(f"WARN 最近活动已停滞 {int(stale_s)}s，执行进程可能已死（用日志与进程列表核实）")
+    return 0
+
+
+def _cmd_submit(args: argparse.Namespace, argv: list[str] | None) -> int:
+    """把本次执行脱离进程组丢到后台：日志落文件、提交清单落 json、立即返回。"""
+    project_dir = Path(args.project_dir).resolve()
+    log_dir = _report_root(project_dir, args.plan_id)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = log_dir / f"submit-{stamp}.log"
+    child_argv = [a for a in (argv if argv is not None else sys.argv[1:]) if a != "--submit"]
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    log_handle = open(log_path, "ab")  # noqa: SIM115 - 句柄交给子进程继承后本进程即可关闭
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "bigbear_test_runner", *child_argv],
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=creationflags,
+            start_new_session=(os.name != "nt"),
+            cwd=str(project_dir),
+        )
+    finally:
+        log_handle.close()
+    manifest = {
+        "pid": proc.pid,
+        "plan_id": args.plan_id,
+        "log": str(log_path),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "command": " ".join(child_argv),
+    }
+    (log_dir / "submit.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(
+        json.dumps(
+            {
+                "submitted": True,
+                "pid": proc.pid,
+                "log": str(log_path),
+                "status_hint": f"bigbear-test-runner --status --project-dir {project_dir} --plan-id {args.plan_id}",
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.submit and args.status:
+        print("error: --submit 与 --status 互斥", file=sys.stderr)
+        return 2
+    if args.status:
+        return _cmd_status(args)
 
     loaded = _load_cwd_env()
     if loaded:
@@ -211,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
+        if args.submit:
+            return _cmd_submit(args, argv)
         return asyncio.run(
             executor.execute_plan(
                 plan,
@@ -219,6 +359,7 @@ def main(argv: list[str] | None = None) -> int:
                 debug=args.debug,
                 skills_dirs=args.skills_dir,
                 report_dir=Path(args.report_dir) if args.report_dir else None,
+                workers=args.workers,
             ),
         )
     except executor.ExecutionError as e:

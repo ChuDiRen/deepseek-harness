@@ -8,19 +8,32 @@
       "gates": [
         {
           "type": "any",
-          "patterns": ["AI-信息采集/*/json/*.json", "AI-信息采集/*/img/*.png"]
+          "patterns": [
+            "AI-信息采集/**/json/*.json",
+            "AI-信息采集/**/img/*.png"
+          ]
         }
       ]
     },
     {
       "id": "testpoint",
       "name": "测试点分析",
-      "gates": [{ "type": "artifact", "pattern": "AI-测试点分析/**/*.md" }]
+      "gates": [
+        {
+          "type": "artifact",
+          "pattern": "AI-测试点分析/**/*.md"
+        }
+      ]
     },
     {
       "id": "case",
       "name": "测试用例",
-      "gates": [{ "type": "artifact", "pattern": "AI-测试用例/**/*.md" }]
+      "gates": [
+        {
+          "type": "artifact",
+          "pattern": "AI-测试用例/**/*.md"
+        }
+      ]
     },
     {
       "id": "orchestrate",
@@ -38,7 +51,12 @@
     {
       "id": "plan",
       "name": "测试计划",
-      "gates": [{ "type": "yaml", "pattern": "AI-自动化测试计划/*/meta.yaml" }]
+      "gates": [
+        {
+          "type": "yaml",
+          "pattern": "AI-自动化测试计划/*/meta.yaml"
+        }
+      ]
     },
     {
       "id": "execute",
@@ -56,7 +74,14 @@
     {
       "id": "report",
       "name": "HTML 报告",
-      "gates": [{ "type": "any", "patterns": ["AI-自动化测试报告/**/report.html"] }]
+      "gates": [
+        {
+          "type": "any",
+          "patterns": [
+            "AI-自动化测试报告/**/report.html"
+          ]
+        }
+      ]
     }
   ]
 }

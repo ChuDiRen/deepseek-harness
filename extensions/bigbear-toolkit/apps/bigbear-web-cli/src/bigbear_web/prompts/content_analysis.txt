@@ -16,5 +16,9 @@ You are an AI assistant specialized in visual content understanding.
 ## User Description:
 {description}
 
+## Coordinate Rules:
+- bbox 单位是截图像素（与 Image size 一致），禁止输出 0-1000 归一化值。
+- 所有坐标必须落在 0..{original_width}（x）/ 0..{original_height}（y）之内。
+
 ## Screenshot Analysis:
 - Image size: {original_width}x{original_height} pixels

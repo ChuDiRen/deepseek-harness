@@ -1,6 +1,8 @@
 import { access, constants, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 //#region node_modules/.pnpm/@deepseek-ai+cosmokit@1.8.6/node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
@@ -969,6 +971,737 @@ function deriveEnv(config) {
 	return assignments.sort(([left], [right]) => left.localeCompare(right));
 }
 //#endregion
+//#region src/ledger-tool.ts
+/**
+* The `bigbear_ledger` host tool: typed access to the bigbear chain ledger
+* (init/show/next/start/check/advance) without shell round-trips.
+*
+* The Python script under the toolkit's `bigbear-chain-ledger` skill stays the
+* kernel — per-chain state files, O_EXCL locking, and gate checking already
+* live there and are shared with the optional MCP server. This tool only
+* resolves a Python interpreter (workspace venv first), spawns the script, and
+* projects its process outcome onto the model-facing result. The definition is
+* a plain object matching the host `ctx.tools.register` contract, keeping this
+* extension free of build-time harness imports.
+*/
+/** Ledger actions the tool exposes; each maps to one ledger.py subcommand. */
+const ACTIONS$2 = [
+	"init",
+	"show",
+	"next",
+	"start",
+	"check",
+	"advance"
+];
+/** Bigbear chain identifiers; `init` requires one, other actions may omit it. */
+const CHAINS = [
+	"api",
+	"web",
+	"app"
+];
+/** Upper bound for one ledger invocation; gate globs over large trees stay well under it. */
+const LEDGER_TIMEOUT_MS = 6e4;
+/**
+* Resolve the Python interpreter that runs the ledger kernel. The workspace
+* venv wins (its site-packages carry PyYAML for the YAML gates); system
+* interpreters are the fallback for pre-bootstrap sessions.
+* @param projectDir - absolute project root containing `.venv-bigbear`.
+* @returns interpreter argv[0]; throws when nothing usable is present.
+*/
+function resolveLedgerPython(projectDir) {
+	const venvPython = process.platform === "win32" ? join(projectDir, ".venv-bigbear", "Scripts", "python.exe") : join(projectDir, ".venv-bigbear", "bin", "python");
+	if (existsSync(venvPython)) return venvPython;
+	for (const candidate of ["python3", "python"]) if (existsSync(candidate)) return candidate;
+	throw new Error("bigbear_ledger: 没有可用的 Python 解释器（工作区 .venv-bigbear 不存在且 PATH 无 python）。先运行 bigbear-env-bootstrap 的 provision.py 建立工作区环境");
+}
+/**
+* Validate one action's required parameters beyond the JSON-schema enums.
+* @param args - parsed tool arguments.
+* @returns human-readable violation list; empty when the call is well-formed.
+*/
+function validateLedgerArgs(args) {
+	const problems = [];
+	if (args.action === "init" && args.chain === void 0) problems.push("init 需要 chain（api|web|app）");
+	if ((args.action === "start" || args.action === "check" || args.action === "advance") && !args.step) problems.push(`${args.action} 需要 step（步骤 id）`);
+	if (args.action === "advance" && args.status === void 0) problems.push("advance 需要 status（done|failed）");
+	return problems;
+}
+/**
+* Build the ledger argv for one action against the toolkit kernel script.
+* @param scriptPath - absolute ledger.py path inside the toolkit skill tree.
+* @param args - validated tool arguments.
+* @returns complete child argv.
+*/
+function buildLedgerArgv(scriptPath, args) {
+	const argv = [
+		scriptPath,
+		args.action,
+		"--project-dir",
+		args.project_dir
+	];
+	if (args.chain !== void 0) argv.push("--chain", args.chain);
+	if (args.step !== void 0) argv.push("--step", args.step);
+	if (args.status !== void 0) argv.push("--status", args.status);
+	for (const artifact of args.artifacts ?? []) argv.push("--artifact", artifact);
+	if (args.note !== void 0 && args.note !== "") argv.push("--note", args.note);
+	if (args.force === true) argv.push("--force");
+	return argv;
+}
+/**
+* Run one ledger action and project its outcome. Exit code 2 is a normal
+* gate/parameter failure the model must read and react to, so it resolves as
+* `ok: false` instead of throwing; only a missing interpreter or a spawn
+* failure throws.
+* @param scriptPath - absolute ledger.py path.
+* @param args - validated tool arguments.
+* @param signal - host cancellation signal forwarded to the child.
+* @returns structured process outcome.
+*/
+async function runLedger(scriptPath, args, signal) {
+	const python = resolveLedgerPython(args.project_dir);
+	const argv = buildLedgerArgv(scriptPath, args);
+	return await new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(python, argv, {
+			cwd: args.project_dir,
+			env: {
+				...process.env,
+				PYTHONIOENCODING: "utf-8",
+				PYTHONUTF8: "1"
+			},
+			windowsHide: true
+		});
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+		const timer = setTimeout(() => child.kill("SIGKILL"), LEDGER_TIMEOUT_MS);
+		const abort = () => child.kill("SIGKILL");
+		signal?.addEventListener("abort", abort, { once: true });
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			rejectPromise(/* @__PURE__ */ new Error(`bigbear_ledger: 无法启动 ${python}: ${error.message}`));
+		});
+		child.on("close", (code) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			resolvePromise({
+				ok: code === 0,
+				action: args.action,
+				exit_code: code ?? -1,
+				output: stdout.slice(-4e3),
+				error: stderr.slice(-4e3)
+			});
+		});
+	});
+}
+const TOOL_PARAMETERS$2 = {
+	type: "object",
+	additionalProperties: false,
+	required: ["action", "project_dir"],
+	properties: {
+		action: {
+			type: "string",
+			enum: [...ACTIONS$2],
+			description: "init 建账 | show 全表 | next 下一个待办 | start 标记进行中 | check 跑门禁 | advance 推进步骤"
+		},
+		project_dir: {
+			type: "string",
+			description: "项目根绝对路径（账本与 AI-* 产物所在目录）"
+		},
+		chain: {
+			type: "string",
+			enum: [...CHAINS],
+			description: "链；init 必填，其余动作在多链账本并存时必填，省略则自动定位唯一账本"
+		},
+		step: {
+			type: "string",
+			description: "步骤 id（start/check/advance 必填），如 record / plan / execute"
+		},
+		status: {
+			type: "string",
+			enum: ["done", "failed"],
+			description: "advance 的目标状态；done 必须先过门禁（--force 显式豁免留痕）"
+		},
+		artifacts: {
+			type: "array",
+			items: { type: "string" },
+			description: "advance 时登记的产物相对路径（可多条）"
+		},
+		note: {
+			type: "string",
+			description: "advance 时附注的一句话结论"
+		},
+		force: {
+			type: "boolean",
+			description: "advance 豁免门禁（账本留痕），默认 false"
+		}
+	}
+};
+const TOOL_OUTPUT_SCHEMA$2 = {
+	type: "object",
+	additionalProperties: false,
+	required: [
+		"ok",
+		"action",
+		"exit_code",
+		"output",
+		"error"
+	],
+	properties: {
+		ok: { type: "boolean" },
+		action: { type: "string" },
+		exit_code: { type: "integer" },
+		output: { type: "string" },
+		error: { type: "string" }
+	}
+};
+/**
+* Assemble the `bigbear_ledger` tool definition against one resolved toolkit.
+* @param skillDir - toolkit skill directory (the ledger kernel lives under it).
+* @returns registry-ready tool definition.
+*/
+function buildLedgerTool(skillDir) {
+	const scriptPath = join(skillDir, "bigbear-chain-ledger", "scripts", "ledger.py");
+	return {
+		name: "bigbear_ledger",
+		description: "大熊链路账本：查询与推进 API/Web/APP 自动化链路的带门禁步骤台账（record→…→report）。状态按链分文件（AI-项目状态.<chain>.json），写操作自带锁；advance 到 done 会先校验该步产物门禁。取代旧的 python ledger.py 命令行调用。",
+		parameters: TOOL_PARAMETERS$2,
+		output: {
+			schema: TOOL_OUTPUT_SCHEMA$2,
+			render(_args, value) {
+				const result = value;
+				return [{
+					type: "text",
+					text: `${result.ok ? `账本 ${result.action} 完成` : `账本 ${result.action} 未过（exit ${result.exit_code}）`}\n${result.output.trim().slice(-1500)}${result.error.trim() !== "" ? `\n[stderr] ${result.error.trim().slice(-400)}` : ""}`
+				}];
+			}
+		},
+		async execute(rawArgs, exec) {
+			const args = rawArgs;
+			const problems = validateLedgerArgs(args);
+			if (problems.length > 0) throw new Error(`bigbear_ledger 参数不完整: ${problems.join("；")}`);
+			return await runLedger(scriptPath, args, exec.signal);
+		},
+		presentCall(args) {
+			return {
+				card: "generic",
+				title: `大熊账本 · ${typeof args.action === "string" ? args.action : "?"}`,
+				kind: "other",
+				rawInput: args
+			};
+		},
+		timeoutMs: LEDGER_TIMEOUT_MS
+	};
+}
+//#endregion
+//#region src/browser-tool.ts
+/**
+* The `bigbear_browser` host tool: AI-vision browser driving through the
+* toolkit's `bigbear-web-cli` without shell round-trips.
+*
+* The Python CLI stays the kernel — browser resolution, CDP lifecycle, AI
+* element location, and the doctor diagnostics all live there. This tool only
+* resolves the CLI executable from the workspace venv, maps one typed action
+* onto its argv, and projects the process outcome onto the model-facing
+* result. The definition is a plain object matching the host
+* `ctx.tools.register` contract, keeping this extension free of build-time
+* harness imports.
+*/
+/** Browser tool actions; each maps to one bigbear-web-cli subcommand. */
+const ACTIONS$1 = [
+	"start",
+	"navigate",
+	"click",
+	"input",
+	"scroll",
+	"screenshot",
+	"batch",
+	"get",
+	"close",
+	"kill",
+	"doctor"
+];
+/** Actions that must not run concurrently with a different CDP port… documented via the port param. */
+const DEFAULT_PORT = 9300;
+/** AI-vision actions call the gateway; plain driving actions finish far earlier. */
+const BROWSER_TIMEOUT_MS = 24e4;
+/**
+* Resolve the workspace `bigbear-web-cli` executable. Provisioned venvs place
+* the console script under `Scripts`/`bin` exactly like the ledger venv python.
+* @param projectDir - absolute project root containing `.venv-bigbear`.
+* @returns executable path; throws when the workspace is not provisioned.
+*/
+function resolveBrowserCli(projectDir) {
+	const exe = process.platform === "win32" ? join(projectDir, ".venv-bigbear", "Scripts", "bigbear-web-cli.exe") : join(projectDir, ".venv-bigbear", "bin", "bigbear-web-cli");
+	if (existsSync(exe)) return exe;
+	throw new Error("bigbear_browser: 工作区没有 bigbear-web-cli（.venv-bigbear 未部署）。先按 bigbear-env-bootstrap 技能运行 provision.py --apps \"web-record,web-cli,test-runner\" --playwright");
+}
+/**
+* Validate one action's required parameters beyond the JSON-schema enums.
+* @param args - parsed tool arguments.
+* @returns human-readable violation list; empty when the call is well-formed.
+*/
+function validateBrowserArgs(args) {
+	const problems = [];
+	if (args.action === "navigate" && !args.url) problems.push("navigate 需要 url");
+	if (args.action === "click" && !args.element) problems.push("click 需要 element（元素描述）");
+	if (args.action === "input" && (!args.element || args.text === void 0)) problems.push("input 需要 element + text");
+	if (args.action === "scroll" && !args.direction) problems.push("scroll 需要 direction（up|down|left|right）");
+	if (args.action === "screenshot" && !args.output) problems.push("screenshot 需要 output（保存路径）");
+	if (args.action === "batch" && (!args.instructions || args.instructions.length === 0)) problems.push("batch 需要 instructions（[\"click 描述\", \"input 描述::值\", ...]）");
+	if (args.action === "get" && !args.description) problems.push("get 需要 description（区域描述）");
+	return problems;
+}
+/**
+* Build the web-cli argv for one action. Global `--port` precedes the
+* subcommand so every call stays pinned to its Flow's CDP port.
+* @param exe - resolved bigbear-web-cli executable.
+* @param args - validated tool arguments.
+* @returns complete child argv.
+*/
+function buildBrowserArgv(exe, args) {
+	const argv = [
+		exe,
+		"--port",
+		String(args.port ?? DEFAULT_PORT)
+	];
+	switch (args.action) {
+		case "start":
+			argv.push("start");
+			if (args.user_data_dir) argv.push("--user-data-dir", args.user_data_dir);
+			break;
+		case "navigate":
+			argv.push("navigate", args.url ?? "");
+			break;
+		case "click":
+			argv.push("click", args.element ?? "");
+			if (args.enhanced) argv.push("--enhanced", args.enhanced);
+			break;
+		case "input":
+			argv.push("input", args.element ?? "", args.text ?? "");
+			if (args.enhanced) argv.push("--enhanced", args.enhanced);
+			break;
+		case "scroll":
+			argv.push("scroll", args.direction ?? "down");
+			if (args.region) argv.push("--region", args.region);
+			if (args.count !== void 0) argv.push("--count", String(args.count));
+			break;
+		case "screenshot":
+			argv.push("screenshot", args.output ?? "");
+			break;
+		case "batch":
+			argv.push("batch", ...args.instructions ?? []);
+			break;
+		case "get":
+			argv.push("get", args.description ?? "");
+			break;
+		case "close":
+			argv.push("close");
+			break;
+		case "kill":
+			argv.push("kill");
+			break;
+		case "doctor":
+			argv.push("doctor");
+			if (args.no_launch === true) argv.push("--no-launch");
+			break;
+	}
+	return argv;
+}
+/**
+* Run one browser action and project its outcome. Nonzero exit is a normal
+* failure the model must read (doctor findings, AI location miss), so it
+* resolves as `ok: false` instead of throwing; only a missing CLI or a spawn
+* failure throws.
+* @param exe - resolved bigbear-web-cli executable.
+* @param args - validated tool arguments.
+* @param signal - host cancellation signal forwarded to the child.
+* @returns structured process outcome.
+*/
+async function runBrowser(exe, args, signal) {
+	const argv = [...buildBrowserArgv(exe, args)];
+	const command = argv[0];
+	return await new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(command, argv.slice(1), {
+			cwd: args.project_dir,
+			env: {
+				...process.env,
+				PYTHONIOENCODING: "utf-8",
+				PYTHONUTF8: "1"
+			},
+			windowsHide: true
+		});
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+		const timer = setTimeout(() => child.kill("SIGKILL"), BROWSER_TIMEOUT_MS);
+		const abort = () => child.kill("SIGKILL");
+		signal?.addEventListener("abort", abort, { once: true });
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			rejectPromise(/* @__PURE__ */ new Error(`bigbear_browser: 无法启动 ${command}: ${error.message}`));
+		});
+		child.on("close", (code) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			resolvePromise({
+				ok: code === 0,
+				action: args.action,
+				exit_code: code ?? -1,
+				output: stdout.slice(-4e3),
+				error: stderr.slice(-4e3)
+			});
+		});
+	});
+}
+const TOOL_PARAMETERS$1 = {
+	type: "object",
+	additionalProperties: false,
+	required: ["action", "project_dir"],
+	properties: {
+		action: {
+			type: "string",
+			enum: [...ACTIONS$1],
+			description: "start 连接/启动浏览器 | navigate 打开网址 | click AI点击元素 | input AI输入文本 | scroll 滚动 | screenshot 截图 | batch 批量并行操作 | get 读取区域内容 | close 关页面 | kill 按端口清理残留浏览器进程 | doctor 环境体检"
+		},
+		project_dir: {
+			type: "string",
+			description: "项目工作区根绝对路径（内含 .venv-bigbear）"
+		},
+		port: {
+			type: "integer",
+			description: "CDP 端口，默认 9300；并行 Flow 必须各用独占端口（如 9300+flow序号×10）"
+		},
+		url: {
+			type: "string",
+			description: "navigate 的目标网址"
+		},
+		element: {
+			type: "string",
+			description: "click/input 的元素自然语言描述"
+		},
+		text: {
+			type: "string",
+			description: "input 要输入的文本"
+		},
+		direction: {
+			type: "string",
+			enum: [
+				"up",
+				"down",
+				"left",
+				"right"
+			],
+			description: "scroll 的方向"
+		},
+		count: {
+			type: "integer",
+			description: "scroll 的滚动次数，默认 1"
+		},
+		region: {
+			type: "string",
+			description: "scroll 的区域描述，AI 识别后聚焦滚动"
+		},
+		enhanced: {
+			type: "string",
+			description: "click/input 的元素查找加强说明"
+		},
+		description: {
+			type: "string",
+			description: "get 的区域描述，如\"标题下方的正文\""
+		},
+		instructions: {
+			type: "array",
+			items: { type: "string" },
+			description: "batch 的指令列表，格式 \"click 描述\" 或 \"input 描述::值\""
+		},
+		output: {
+			type: "string",
+			description: "screenshot 的保存路径"
+		},
+		no_launch: {
+			type: "boolean",
+			description: "doctor 跳过实启验证，只查配置与端口"
+		},
+		user_data_dir: {
+			type: "string",
+			description: "start 的独立用户数据目录（保持登录态）"
+		}
+	}
+};
+const TOOL_OUTPUT_SCHEMA$1 = {
+	type: "object",
+	additionalProperties: false,
+	required: [
+		"ok",
+		"action",
+		"exit_code",
+		"output",
+		"error"
+	],
+	properties: {
+		ok: { type: "boolean" },
+		action: { type: "string" },
+		exit_code: { type: "integer" },
+		output: { type: "string" },
+		error: { type: "string" }
+	}
+};
+/**
+* Assemble the `bigbear_browser` tool definition.
+* @returns registry-ready tool definition.
+*/
+function buildBrowserTool() {
+	return {
+		name: "bigbear_browser",
+		description: "大熊 AI 视觉浏览器：连接/驱动工作区浏览器完成网页操作与读取（打开网址、按描述点击/输入、滚动、截图、批量操作、读取区域内容）。动作经 bigbear-web-cli 执行，可执行文件由工作区环境清单解析。取代旧的 bigbear-web-cli 命令行调用；收尾清理用 action=kill。",
+		parameters: TOOL_PARAMETERS$1,
+		output: {
+			schema: TOOL_OUTPUT_SCHEMA$1,
+			render(_args, value) {
+				const result = value;
+				return [{
+					type: "text",
+					text: `${result.ok ? `浏览器 ${result.action} 完成` : `浏览器 ${result.action} 未过（exit ${result.exit_code}）`}\n${result.output.trim().slice(-1500)}${result.error.trim() !== "" ? `\n[stderr] ${result.error.trim().slice(-400)}` : ""}`
+				}];
+			}
+		},
+		async execute(rawArgs, exec) {
+			const args = rawArgs;
+			const problems = validateBrowserArgs(args);
+			if (problems.length > 0) throw new Error(`bigbear_browser 参数不完整: ${problems.join("；")}`);
+			return await runBrowser(resolveBrowserCli(args.project_dir), args, exec.signal);
+		},
+		presentCall(args) {
+			return {
+				card: "generic",
+				title: `大熊浏览器 · ${typeof args.action === "string" ? args.action : "?"}`,
+				kind: "other",
+				rawInput: args
+			};
+		},
+		timeoutMs: BROWSER_TIMEOUT_MS
+	};
+}
+//#endregion
+//#region src/runner-tool.ts
+/**
+* The `bigbear_runner` host tool: background test-plan execution and progress
+* queries through the toolkit's `bigbear-test-runner` without shell
+* round-trips.
+*
+* Only `submit`/`status` are exposed on purpose: full plans run for tens of
+* minutes, so synchronous execution would burn the session turn and die with
+* the host process — the personas' turn contract already mandates the
+* submit-then-poll discipline. The toolkit CLI stays the kernel; this tool
+* resolves the workspace executable, injects the plugin-resolved skills dir,
+* and projects the process outcome onto the model-facing result.
+*/
+/** Runner actions; `execute` is deliberately absent (must run detached). */
+const ACTIONS = ["submit", "status"];
+/** Submit returns immediately; status reads a run directory. */
+const RUNNER_TIMEOUT_MS = 12e4;
+/**
+* Resolve the workspace `bigbear-test-runner` executable.
+* @param projectDir - absolute project root containing `.venv-bigbear`.
+* @returns executable path; throws when the workspace is not provisioned.
+*/
+function resolveRunnerCli(projectDir) {
+	const exe = process.platform === "win32" ? join(projectDir, ".venv-bigbear", "Scripts", "bigbear-test-runner.exe") : join(projectDir, ".venv-bigbear", "bin", "bigbear-test-runner");
+	if (existsSync(exe)) return exe;
+	throw new Error("bigbear_runner: 工作区没有 bigbear-test-runner（.venv-bigbear 未部署）。先按 bigbear-env-bootstrap 技能运行 provision.py --apps \"test-runner\"");
+}
+/**
+* Build the runner argv for one action. `--skills-dir` is injected from the
+* plugin-resolved toolkit directory so callers never spell it out; submit
+* also pins `--debug` for complete run logs.
+* @param exe - resolved bigbear-test-runner executable.
+* @param args - validated tool arguments.
+* @param skillsDir - toolkit skills dir injected by the plugin.
+* @returns complete child argv.
+*/
+function buildRunnerArgv(exe, args, skillsDir) {
+	const argv = [
+		exe,
+		"--project-dir",
+		args.project_dir,
+		"--plan-id",
+		args.plan_id
+	];
+	if (skillsDir !== "") argv.push("--skills-dir", skillsDir);
+	if (args.action === "submit") {
+		argv.push("--submit", "--debug");
+		if (args.workers !== void 0) argv.push("--workers", String(args.workers));
+		if (args.system_prompt) argv.push("--system-prompt", args.system_prompt);
+	}
+	if (args.action === "status") argv.push("--status");
+	return argv;
+}
+/**
+* Run one runner action and project its outcome. Nonzero exit is a normal
+* failure the model must read (missing run, bad plan id), so it resolves as
+* `ok: false` instead of throwing; only a missing CLI or a spawn failure
+* throws.
+* @param exe - resolved bigbear-test-runner executable.
+* @param args - validated tool arguments.
+* @param skillsDir - toolkit skills dir injected by the plugin.
+* @param signal - host cancellation signal forwarded to the child.
+* @returns structured process outcome.
+*/
+async function runRunner(exe, args, skillsDir, signal) {
+	const argv = [...buildRunnerArgv(exe, args, skillsDir)];
+	const command = argv[0];
+	return await new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(command, argv.slice(1), {
+			cwd: args.project_dir,
+			env: {
+				...process.env,
+				PYTHONIOENCODING: "utf-8",
+				PYTHONUTF8: "1"
+			},
+			windowsHide: true
+		});
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+		const timer = setTimeout(() => child.kill("SIGKILL"), RUNNER_TIMEOUT_MS);
+		const abort = () => child.kill("SIGKILL");
+		signal?.addEventListener("abort", abort, { once: true });
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			rejectPromise(/* @__PURE__ */ new Error(`bigbear_runner: 无法启动 ${command}: ${error.message}`));
+		});
+		child.on("close", (code) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			resolvePromise({
+				ok: code === 0,
+				action: args.action,
+				exit_code: code ?? -1,
+				output: stdout.slice(-4e3),
+				error: stderr.slice(-4e3)
+			});
+		});
+	});
+}
+const TOOL_PARAMETERS = {
+	type: "object",
+	additionalProperties: false,
+	required: [
+		"action",
+		"project_dir",
+		"plan_id"
+	],
+	properties: {
+		action: {
+			type: "string",
+			enum: [...ACTIONS],
+			description: "submit 后台提交执行（立即返回日志与 pid）| status 查询最近一次运行进度"
+		},
+		project_dir: {
+			type: "string",
+			description: "项目工作区根绝对路径（内含 AI-自动化测试计划 与 .venv-bigbear）"
+		},
+		plan_id: {
+			type: "string",
+			description: "测试计划 ID，对应 AI-自动化测试计划/<plan_id>/meta.yaml"
+		},
+		workers: {
+			type: "integer",
+			description: "submit 的 Flow 级并行 worker 数（xdist）；省略则按计划策略执行"
+		},
+		system_prompt: {
+			type: "string",
+			description: "submit 追加给执行 agent 的补充约束（如 api 链的 CLI 调用纪律）"
+		}
+	}
+};
+const TOOL_OUTPUT_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: [
+		"ok",
+		"action",
+		"exit_code",
+		"output",
+		"error"
+	],
+	properties: {
+		ok: { type: "boolean" },
+		action: { type: "string" },
+		exit_code: { type: "integer" },
+		output: { type: "string" },
+		error: { type: "string" }
+	}
+};
+/**
+* Assemble the `bigbear_runner` tool definition.
+* @param skillsDir - toolkit skills dir resolved by the plugin at registration.
+* @returns registry-ready tool definition.
+*/
+function buildRunnerTool(skillsDir) {
+	return {
+		name: "bigbear_runner",
+		description: "大熊测试执行器：后台提交测试计划或查询运行进度。submit 立即返回（日志路径与 pid），用 status 轮询到 batch_result.json 出现；task FAIL 只记该 task 并继续，一次执行即全量覆盖。取代旧的 bigbear-test-runner 命令行调用；不支持同步执行——长跑必须后台。",
+		parameters: TOOL_PARAMETERS,
+		output: {
+			schema: TOOL_OUTPUT_SCHEMA,
+			render(_args, value) {
+				const result = value;
+				return [{
+					type: "text",
+					text: `${result.ok ? `执行器 ${result.action} 完成` : `执行器 ${result.action} 未过（exit ${result.exit_code}）`}\n${result.output.trim().slice(-1500)}${result.error.trim() !== "" ? `\n[stderr] ${result.error.trim().slice(-400)}` : ""}`
+				}];
+			}
+		},
+		async execute(rawArgs, exec) {
+			const args = rawArgs;
+			return await runRunner(resolveRunnerCli(args.project_dir), args, skillsDir, exec.signal);
+		},
+		presentCall(args) {
+			return {
+				card: "generic",
+				title: `大熊执行器 · ${typeof args.action === "string" ? args.action : "?"}`,
+				kind: "other",
+				rawInput: args
+			};
+		},
+		timeoutMs: RUNNER_TIMEOUT_MS
+	};
+}
+//#endregion
 //#region src/index.ts
 /**
 * dsh-bigbear-agents — registers the three bigbear-toolkit automation agent
@@ -992,8 +1725,15 @@ function deriveEnv(config) {
 */
 /** Loader namespace name for this plugin row. */
 const name = "bigbear-agents";
-/** Required host services. */
-const inject = ["agentPresets", "shellEnv"];
+/**
+* Required host services — only `tools`. The ledger tool is this plugin's
+* minimal capability and every shipped profile mounts the tools service.
+* Presets and shellEnv injection are optional enrichments: the acp profile has
+* no agent-preset registry, and declaring it here would park the whole row
+* pending forever (observed on the acp profile). Availability is probed in
+* {@link apply} instead.
+*/
+const inject = ["tools"];
 /** Directory holding one `*.md` persona per preset id. */
 const PERSONAS_DIR = fileURLToPath(new URL("../personas/", import.meta.url));
 /**
@@ -1014,6 +1754,18 @@ const SKILL_DIR_PLACEHOLDER = "{{BIGBEAR_SKILL_DIR}}";
 const IRON_LAWS_MARKER = "{{BIGBEAR_IRON_LAWS}}";
 /** Shared iron-law paragraph spliced into every persona at {@link IRON_LAWS_MARKER}. */
 const IRON_LAWS_PATH = join(PERSONAS_DIR, "_shared", "iron-laws.md");
+/** Shared turn-contract paragraph spliced at {@link TURN_CONTRACT_MARKER}. */
+const TURN_CONTRACT_PATH = join(PERSONAS_DIR, "_shared", "turn-contract.md");
+/**
+* Turn contract for the chain-agnostic test-mode preset: the chain is decided
+* at session time (see the persona's routing section), so this contract
+* parameterizes the chain by conversation state instead of a splice placeholder.
+*/
+const TURN_CONTRACT_TEST_PATH = join(PERSONAS_DIR, "_shared", "turn-contract-test.md");
+/** Per-persona marker replaced by the chain-substituted turn contract. */
+const TURN_CONTRACT_MARKER = "{{BIGBEAR_TURN_CONTRACT}}";
+/** Chain name placeholder inside the shared turn contract, substituted per preset. */
+const TURN_CONTRACT_CHAIN_PLACEHOLDER = "{{BIGBEAR_CHAIN}}";
 /**
 * Prompt variables the agent loop registers (`packages/core/agent-loop`):
 * the only `{{…}}` syntax allowed to survive the persona splice into the
@@ -1136,29 +1888,13 @@ function commonPlugins(skillDir) {
 	];
 }
 /** Preset roster in registration order; `persona` names `personas/<id>.md`. */
-const PRESETS = [
-	{
-		id: "bigbear-web",
-		name: "Web 自动化",
-		description: "大熊工具箱 Web UI 全链路：页面采集→测试点→用例→编排→计划→执行→报告。",
-		order: 5,
-		persona: "bigbear-web.md"
-	},
-	{
-		id: "bigbear-api",
-		name: "API 自动化",
-		description: "大熊工具箱接口全链路：mitmproxy 录制→接口文档→用例→编排→计划→执行→报告。",
-		order: 6,
-		persona: "bigbear-api.md"
-	},
-	{
-		id: "bigbear-android",
-		name: "APP 自动化",
-		description: "大熊工具箱安卓全链路：设备采集→测试点→用例→编排→计划；真机执行走 adb+AI 视觉驱动。",
-		order: 7,
-		persona: "bigbear-android.md"
-	}
-];
+const PRESETS = [{
+	id: "bigbear-test",
+	name: "测试模式",
+	description: "大熊工具箱测试模式：Web / API / APP 三链全流程总控；按目标自动判定链路，走 采集→测试点→用例→编排→计划→执行→报告。",
+	order: 5,
+	persona: "bigbear-test.md"
+}];
 /**
 * Validate a parsed Cordis entry list the same way the registry does, so a
 * malformed declaration fails loud at activation instead of at session join.
@@ -1189,7 +1925,7 @@ function entryListProblem(rows, at = "") {
 * @param ctx - host Cordis context.
 * @param config - plain extension config.
 */
-function applyEnv(ctx, config) {
+function applyEnv(ctx, shellEnv, config) {
 	const variables = {};
 	const resolved = {};
 	for (const [name, value] of deriveEnv(config)) {
@@ -1198,7 +1934,7 @@ function applyEnv(ctx, config) {
 		variables[key] = { description: `Bigbear toolkit gateway value for ${name}` };
 		resolved[key] = value;
 	}
-	ctx.shellEnv.register({
+	shellEnv.register({
 		name: "bigbear-agents",
 		variables,
 		resolve: () => resolved
@@ -1243,14 +1979,34 @@ function assertNoUnresolvedPlaceholders(prefix, persona) {
 */
 async function apply(ctx, config = {}) {
 	const values = plainConfig(config);
-	applyEnv(ctx, values);
 	const skillDir = await resolveSkillDir(values.toolkitDir);
+	ctx.tools.register(buildLedgerTool(skillDir));
+	ctx.tools.register(buildBrowserTool());
+	ctx.tools.register(buildRunnerTool(skillDir));
+	const reflect = ctx.reflect;
+	const presets = reflect?.get("agentPresets", false);
+	if (typeof presets?.register === "function") {
+		const shellEnv = reflect?.get("shellEnv", false);
+		if (typeof shellEnv?.register === "function") applyEnv(ctx, shellEnv, values);
+		await registerPresets(ctx, presets, values, skillDir);
+	} else reflect?.get("logger", false)?.warn?.("bigbear-agents: host has no agentPresets service — presets and gateway env injection skipped (tool-only mode)");
+}
+/**
+* Register the three bigbear presets with persona splicing and row validation.
+* @param ctx - host Cordis context with agentPresets available.
+* @param presets - the host preset registry resolved by the reflect lookup.
+* @param values - unwrapped volatile row configuration.
+* @param skillDir - resolved toolkit skill directory.
+*/
+async function registerPresets(ctx, presets, values, skillDir) {
 	const ironLaws = await readIronLaws();
 	for (const preset of PRESETS) {
 		const personaTemplate = await readFile(join(PERSONAS_DIR, preset.persona), "utf8");
 		if (!personaTemplate.includes(SKILL_DIR_PLACEHOLDER)) throw new Error(`bigbear-agents: persona "${preset.persona}" lost its ${SKILL_DIR_PLACEHOLDER} placeholder; the runner needs the concrete skill directory at runtime`);
 		if (!personaTemplate.includes(IRON_LAWS_MARKER)) throw new Error(`bigbear-agents: persona "${preset.persona}" lost its ${IRON_LAWS_MARKER} marker; the shared iron-law paragraph would not splice in`);
-		const prefix = personaTemplate.replaceAll(SKILL_DIR_PLACEHOLDER, skillDir).replaceAll(IRON_LAWS_MARKER, ironLaws);
+		if (!personaTemplate.includes(TURN_CONTRACT_MARKER)) throw new Error(`bigbear-agents: persona "${preset.persona}" lost its ${TURN_CONTRACT_MARKER} marker; the shared turn contract would not splice in`);
+		const turnContract = preset.id === "bigbear-test" ? await readFile(TURN_CONTRACT_TEST_PATH, "utf8") : (await readFile(TURN_CONTRACT_PATH, "utf8")).replaceAll(TURN_CONTRACT_CHAIN_PLACEHOLDER, preset.id === "bigbear-web" ? "web" : preset.id === "bigbear-api" ? "api" : "app");
+		const prefix = personaTemplate.replaceAll(SKILL_DIR_PLACEHOLDER, skillDir).replaceAll(IRON_LAWS_MARKER, ironLaws).replaceAll(TURN_CONTRACT_MARKER, turnContract);
 		assertNoUnresolvedPlaceholders(prefix, preset.persona);
 		const plugins = [
 			{
@@ -1273,7 +2029,7 @@ async function apply(ctx, config = {}) {
 		];
 		const rowProblem = entryListProblem(plugins, `bigbear preset ${preset.id}`);
 		if (rowProblem !== void 0) throw new Error(rowProblem);
-		const dispose = await ctx.agentPresets.register({
+		const dispose = await presets.register({
 			id: preset.id,
 			name: preset.name,
 			description: preset.description,

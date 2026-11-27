@@ -5,7 +5,7 @@ description: 大熊工具箱工作区环境自举。当会话要在沙箱里跑 
 
 # bigbear-env-bootstrap 环境自举
 
-一条命令把工作区配到可跑链路的状态，全部幂等，重复执行安全。
+一条命令把工作区配到可跑链路的状态。**快路径**：首次 provisioning 成功后写标记 `.venv-bigbear/.bigbear-provisioned.json`，同工作区再跑时只做毫秒级文件判断直接通过，不发网络请求、不占会话回合。全部幂等，重复执行安全。
 
 ---
 
@@ -42,12 +42,13 @@ python "{{SKILL_DIR}}/bigbear-env-bootstrap/scripts/provision.py" \
 
 | 步骤 | 行为 |
 | --- | --- |
-| venv | 缺则创建 `<项目根>/.venv-bigbear`，有则复用；后续一切 pip 都走它 |
-| pip | 先 `pip install --upgrade pip` |
-| apps | 每个 app 先 `pip show` 探测，缺了才 `pip install -e <工具箱 apps/<名>>` |
-| playwright | `--playwright` 时设 `PLAYWRIGHT_BROWSERS_PATH=<项目根>/.playwright-browsers` 再装 chromium；此后所有 playwright 调用都必须带同一环境变量 |
+| 快路径 | 标记存在且覆盖本次 `--apps`/`--playwright` 请求 → 秒过返回，不执行下表任何步骤；旧版标记缺环境清单时纯文件操作补写 |
+| venv | 缺则创建 `<项目根>/.venv-bigbear`，有则复用；pip 自升级只在新建时做一次 |
+| apps | 每个 app 先 `pip show` 探测，缺了才 `pip install -e`；**工具箱源码目录只读（沙箱）时自动把 app 源码拷进 `<项目根>/.bigbear-toolkit` 从副本安装**，不再撞墙 |
+| playwright | 三级降级全落工作区：① `<项目根>/.playwright-browsers` 已有 chromium 直接复用；② `playwright install` 下载；③ 下载失败/超时则从本机 playwright 缓存（ms-playwright 等）拷贝。pip 一律 `--no-cache-dir`（沙箱下 pip HTTP 缓存会挂死） |
 | curlrc | 写 `<项目根>/.curlrc`（`ssl-revoke-best-effort`，绕过 schannel 吊销检查） |
-| 键映射 | `DSH_BIGBEAR_AGENT_AI_API_KEY` 存在且项目 `.env` 缺 `AGENT_AI_API_KEY` 时补写（bigbear-test-runner 的 executor 只认明文名） |
+| 键映射 | 已注入的 `DSH_BIGBEAR_*` 别名逐个落进项目 `.env` 明文名（已有键不覆盖） |
+| 标记+清单 | 成功后写 `.venv-bigbear/.bigbear-provisioned.json`：apps 清单 + playwright + **env 环境清单**（python / playwright_browsers / chromium 确定性路径）。链路后续步骤从清单读路径，不现场探测 |
 
 ## 🚦 沙箱铁律
 
@@ -63,3 +64,13 @@ test -f "<项目根>/.env" && grep -c "AGENT_AI_API_KEY" "<项目根>/.env"
 ```
 
 venv 命令行工具全路径约定：`<项目根>/.venv-bigbear/Scripts/<命令>`（Windows）。
+
+## 🚦 Web 链附加：执行前先体检
+
+Web 链 execute 步开工前先跑一次浏览器体检，环境问题一次看完（浏览器通道/网关配置/CDP 端口/实启验证）：
+
+```bash
+"<项目根>/.venv-bigbear/Scripts/bigbear-web-cli.exe" --port <端口> doctor
+```
+
+全 `[OK]` 再开跑；有 `[FAIL]` 按报告修，禁止跳过体检硬跑。
